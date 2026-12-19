@@ -116,16 +116,44 @@
 
         <!-- Center Panel: Signature Emerald Glass Hero Card -->
         <div class="bento-card emerald-hero-card">
-          <div class="floating-glass-layers" aria-hidden="true">
-            <div class="fg-layer fg-back"></div>
-            <div class="fg-layer fg-mid"></div>
-            <div class="fg-layer fg-front">
-              <div class="fg-dot"></div>
-              <div class="fg-lines">
-                <span></span>
-                <span></span>
+          <div class="floating-glass-layers" id="healthGlassDeck" role="button" tabindex="0" aria-label="点击切换歌词同步维度卡片" title="点击抽换状态卡（覆盖率 / 官方同步 / 私有内嵌）">
+            <div class="fg-layer" data-card="0" data-slot="0">
+              <div class="fg-dot dot-health" id="fgDot0"></div>
+              <div class="fg-body">
+                <div class="fg-title-row">
+                  <span class="fg-label" id="fgLabel0">全端歌词覆盖率</span>
+                  <span class="fg-pill" id="fgPill0">1 / 3</span>
+                </div>
+                <div class="fg-sub" id="fgSub0">等待体检生成实时同步报告</div>
+                <div class="fg-bar"><span id="fgBar0" style="width: 0%"></span></div>
               </div>
-              <div class="fg-num" id="heroMiniPct">--%</div>
+              <div class="fg-num" id="fgNum0">--%</div>
+            </div>
+
+            <div class="fg-layer" data-card="1" data-slot="1">
+              <div class="fg-dot dot-official"></div>
+              <div class="fg-body">
+                <div class="fg-title-row">
+                  <span class="fg-label">官方曲库歌词</span>
+                  <span class="fg-pill">2 / 3</span>
+                </div>
+                <div class="fg-sub" id="fgSub1">官方同步 · 含封面与评论</div>
+                <div class="fg-bar"><span id="fgBar1" style="width: 0%"></span></div>
+              </div>
+              <div class="fg-num" id="fgNum1">0 首</div>
+            </div>
+
+            <div class="fg-layer" data-card="2" data-slot="2">
+              <div class="fg-dot dot-private"></div>
+              <div class="fg-body">
+                <div class="fg-title-row">
+                  <span class="fg-label">云盘私有内嵌</span>
+                  <span class="fg-pill">3 / 3</span>
+                </div>
+                <div class="fg-sub" id="fgSub2">无损标签 · 突破版权拦截</div>
+                <div class="fg-bar"><span id="fgBar2" style="width: 0%"></span></div>
+              </div>
+              <div class="fg-num" id="fgNum2">0 首</div>
             </div>
           </div>
 
@@ -155,16 +183,16 @@
           <div class="bento-head">
             <div>
               <h3 class="bento-title">极速新歌内嵌</h3>
-              <p class="bento-sub">拖入 MP3 / FLAC 立即进入歌词工坊</p>
+              <p class="bento-sub">拖入 MP3 / FLAC / AAC / M4A 等立即进入工坊</p>
             </div>
             <span class="chip mini-chip" id="backupCountChip">0 份备份</span>
           </div>
 
           <div class="mini-dropzone" id="dashDropzone">
             <div class="drop-icon">♫</div>
-            <div class="drop-title">拖拽 MP3 / FLAC 到这里</div>
-            <div class="drop-sub">或点击选择本地音频 · 自动解析原标签，不改原文件</div>
-            <input type="file" id="dashFileInput" accept=".mp3,.flac" class="hidden" />
+            <div class="drop-title">拖拽音频文件到这里</div>
+            <div class="drop-sub">MP3/FLAC 无损直嵌 · AAC/M4A/WAV 自动转码内嵌，不改原文件</div>
+            <input type="file" id="dashFileInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff" class="hidden" />
           </div>
 
           <div class="task-mini-box" id="dashTaskBox">
@@ -232,16 +260,17 @@
         <div class="bento-card matte-card studio-col">
           <div class="bento-head">
             <div>
-              <h3 class="bento-title">1. 导入本地音频</h3>
+              <h3 class="bento-title">1. 音源选择（本地 / 云盘直拉）</h3>
               <p class="bento-sub">内存无损内嵌，绝不改动你的原文件</p>
             </div>
+            <button class="mini-pill-btn hidden" id="clearCloudSrcBtn" type="button">解除云盘绑定</button>
           </div>
 
           <div class="studio-dropzone" id="studioDropzone">
-            <div class="drop-icon lg">♪</div>
-            <div class="drop-title" id="studioFileLabel">拖拽 MP3 / FLAC 到此处</div>
-            <div class="drop-sub" id="studioFileMeta">支持保留原有封面 (APIC / PICTURE) · 点击选择文件</div>
-            <input type="file" id="studioFileInput" accept=".mp3,.flac" class="hidden" />
+            <div class="drop-icon lg" id="studioDropIcon">♪</div>
+            <div class="drop-title" id="studioFileLabel">拖拽 MP3 / FLAC / AAC / M4A 到此处</div>
+            <div class="drop-sub" id="studioFileMeta">MP3/FLAC 无损直嵌 · AAC/M4A/WAV 自动转码 · 零改动原文件</div>
+            <input type="file" id="studioFileInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff" class="hidden" />
           </div>
 
           <div class="form-stack">
@@ -258,7 +287,7 @@
               <input type="text" id="stAlbum" class="glass-input" placeholder="例如：绝区零 耀嘉音EP" />
             </label>
 
-            <details class="adv-box">
+            <details class="adv-box" id="stAdvBox">
               <summary>进阶选项：替换云盘旧歌曲并同步歌单</summary>
               <div class="adv-inner">
                 <label class="field">
@@ -309,11 +338,25 @@
           </div>
 
           <div class="lrc-tools">
-            <span class="muted">整体时间轴微调：</span>
+            <span class="muted">时间轴微调：</span>
             <button class="shift-btn" data-shift="-1.0">-1.0s</button>
             <button class="shift-btn" data-shift="-0.5">-0.5s</button>
             <button class="shift-btn" data-shift="0.5">+0.5s</button>
             <button class="shift-btn" data-shift="1.0">+1.0s</button>
+          </div>
+
+          <div class="lrc-tools bilingual-tools">
+            <select id="stBilingualMode" class="mini-select" title="双语排版格式：网易云私有歌词推荐单行同亮">
+              <option value="inline" selected>单行同亮 原文 / 译文（推荐）</option>
+              <option value="space">单行同亮 空格留白（无符号）</option>
+              <option value="interleave">双行同轴（本地播放器适用）</option>
+            </select>
+            <button class="shift-btn emerald-btn" id="stAutoTransBtn" type="button" title="自动将外语歌词逐句译为中文并按原时间轴合并">一键译成中文</button>
+            <label class="shift-btn cursor-pointer" title="导入中文译文 .lrc，按时间轴与当前原文自动合并">
+              合并译文 .lrc
+              <input type="file" id="stTransFileInput" accept=".lrc,.txt" class="hidden" />
+            </label>
+            <button class="shift-btn" id="stStripTransBtn" type="button" title="仅保留原文，清除中文译文">去译文</button>
           </div>
 
           <textarea id="stLrcEditor" class="lrc-editor" placeholder="[00:00.00]歌名 - 歌手&#10;[00:12.34]在这里粘贴或从左侧一键填入带时间轴的 LRC 歌词..."></textarea>

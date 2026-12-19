@@ -19,7 +19,8 @@ VERSION_FILE = ROOT_DIR / "VERSION"
 APP_VERSION = VERSION_FILE.read_text(encoding="utf-8").strip() if VERSION_FILE.exists() else "1.0.0"
 
 from core.cloud_service import LyricOSService, shift_lrc_timestamps
-from core.audio_embed import embed_lyrics_in_memory
+from core.audio_embed import find_ffmpeg, prepare_and_embed_audio
+from core.lrc_bilingual import merge_bilingual_lrc, strip_bilingual_lrc, translate_lrc_to_zh
 
 SERVICE = LyricOSService(DATA_DIR)
 
@@ -43,13 +44,16 @@ class LyricOSHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_bytes(self, data: bytes, ctype: str, download_name: str = None, status: int = 200):
+    def _send_bytes(self, data: bytes, ctype: str, download_name: str = None, status: int = 200, extra_headers: dict = None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         if download_name:
             enc = urllib.parse.quote(download_name)
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{enc}")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -75,7 +79,7 @@ class LyricOSHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/health":
-                return self._send_json({"ok": True, "app": "LyricOS", "version": APP_VERSION})
+                return self._send_json({"ok": True, "app": "LyricOS", "version": APP_VERSION, "ffmpeg": bool(find_ffmpeg())})
 
             if path == "/api/auth/session":
                 return self._send_json(SERVICE.get_session())
@@ -165,6 +169,27 @@ class LyricOSHandler(BaseHTTPRequestHandler):
                 shifted = shift_lrc_timestamps(body.get("lyric") or "", float(body.get("delta") or 0))
                 return self._send_json({"lyric": shifted})
 
+            if path == "/api/lrc/merge":
+                body = self._read_json_body()
+                merged = merge_bilingual_lrc(
+                    body.get("lyric") or "",
+                    body.get("tlyric") or "",
+                    mode=body.get("mode") or "inline",
+                )
+                return self._send_json({"lyric": merged})
+
+            if path == "/api/lrc/strip":
+                body = self._read_json_body()
+                return self._send_json({"lyric": strip_bilingual_lrc(body.get("lyric") or "")})
+
+            if path == "/api/lrc/translate":
+                body = self._read_json_body()
+                res = translate_lrc_to_zh(
+                    body.get("lyric") or "",
+                    mode=body.get("mode") or "inline",
+                )
+                return self._send_json(res)
+
             if path == "/api/studio/inspect":
                 meta, raw = self._read_framed_binary()
                 fname = meta.get("filename") or "audio.mp3"
@@ -174,16 +199,27 @@ class LyricOSHandler(BaseHTTPRequestHandler):
                 meta, raw = self._read_framed_binary()
                 fname = meta.get("filename") or "audio.mp3"
                 ext = Path(fname).suffix.lower().lstrip(".")
-                out_bytes = embed_lyrics_in_memory(
+                cloud_sid = meta.get("cloudSongId")
+                if not raw and cloud_sid:
+                    if not SERVICE.get_session().get("logged_in"):
+                        return self._send_json({"error": "请先扫码登录网易云音乐"}, status=401)
+                    raw, pulled_ext = SERVICE.download_cloud_audio(SERVICE._new_client(), int(cloud_sid))
+                    ext = pulled_ext or ext or "mp3"
+                if not raw:
+                    return self._send_json({"error": "请先拖入本地音频文件，或绑定云盘原音源"}, status=400)
+                out_bytes, out_ext, converted = prepare_and_embed_audio(
                     raw, ext,
                     meta.get("lyrics") or "",
                     meta.get("title") or "",
                     meta.get("artist") or "",
                     meta.get("album") or "",
                 )
-                out_name = f"{meta.get('title') or Path(fname).stem}.{ext}"
-                ctype = "audio/flac" if ext == "flac" else "audio/mpeg"
-                return self._send_bytes(out_bytes, ctype, download_name=out_name)
+                out_name = f"{meta.get('title') or Path(fname).stem}.{out_ext}"
+                ctype = "audio/flac" if out_ext == "flac" else "audio/mpeg"
+                return self._send_bytes(
+                    out_bytes, ctype, download_name=out_name,
+                    extra_headers={"X-Output-Ext": out_ext, "X-Converted": "1" if converted else "0"},
+                )
 
             if path == "/api/studio/upload":
                 meta, raw = self._read_framed_binary()
@@ -198,6 +234,7 @@ class LyricOSHandler(BaseHTTPRequestHandler):
                     replace_old_sid=meta.get("replaceOldSid"),
                     sync_playlists=bool(meta.get("syncPlaylists", True)),
                     delete_old=bool(meta.get("deleteOld", False)),
+                    cloud_source_sid=meta.get("cloudSongId") or meta.get("replaceOldSid"),
                 )
                 return self._send_json({"taskId": tid})
 

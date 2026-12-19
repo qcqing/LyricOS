@@ -12,7 +12,15 @@ from pathlib import Path
 
 from .ncm_eapi import NeteaseEAPI
 from .qr_gen import qr_data_url
-from .audio_embed import embed_lyrics_in_memory, read_audio_metadata
+from .audio_embed import (
+    ALL_SUPPORTED_AUDIO_EXTS,
+    prepare_and_embed_audio,
+    read_audio_metadata,
+)
+from .lrc_bilingual import (
+    has_valid_translation,
+    merge_bilingual_lrc,
+)
 
 INSTRUMENTAL_RE = re.compile(r"\(伴奏\)|钢琴演奏版|出金BGM|メインテーマ|Main Title|纯音乐|Instrumental|Off Vocal|单词", re.I)
 
@@ -371,7 +379,17 @@ class LyricOSService:
         tlyric = (lr.get("tlyric") or {}).get("lyric") or ""
         ok, lines, info = has_real_lyrics(std)
         if ok:
-            return {"source": "official", "lyric": std, "tlyric": tlyric, "lines": lines, "info": info}
+            has_tr = has_valid_translation(tlyric)
+            bilingual = merge_bilingual_lrc(std, tlyric, mode="interleave") if has_tr else std
+            return {
+                "source": "official",
+                "lyric": std,
+                "tlyric": tlyric if has_tr else "",
+                "bilingualLyric": bilingual,
+                "hasTranslation": has_tr,
+                "lines": lines,
+                "info": f"{info}（含官方中文译文）" if has_tr else info,
+            }
         if self.get_session().get("logged_in"):
             uid = self.user_info["uid"]
             try:
@@ -452,12 +470,15 @@ class LyricOSService:
             wcli = self._new_client()
             sid = s["id"]
             lrc = ""
+            tlrc = ""
             try:
                 lr = wcli.eapi_request("/api/song/lyric", {"id": sid, "lv": -1, "tv": -1, "rv": -1}, timeout=20, retries=2)
                 lrc = (lr.get("lrc") or {}).get("lyric") or ""
+                tlrc = (lr.get("tlyric") or {}).get("lyric") or ""
             except Exception:
                 pass
             ok, lines, info = has_real_lyrics(lrc)
+            has_tr = ok and has_valid_translation(tlrc)
             al = s.get("al") or {}
             return {
                 "id": sid,
@@ -467,9 +488,11 @@ class LyricOSService:
                 "picUrl": al.get("picUrl", ""),
                 "durationSec": int((s.get("dt") or 0) // 1000),
                 "hasLyrics": ok,
+                "hasTranslation": has_tr,
                 "lyricLines": lines,
                 "lyricInfo": info,
                 "lyric": lrc if ok else "",
+                "tlyric": tlrc if has_tr else "",
             }
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
             out = list(ex.map(fetch_one, songs))
@@ -520,7 +543,61 @@ class LyricOSService:
         cache["coverage"] = min(100.0, round((counts["official"] + counts["cloud_private"]) * 100.0 / vocal_total, 1))
         self._save_scan_cache(cache)
 
-    # --- Studio: Embed & Direct Upload (with optional playlist migration & old cleanup) ---
+    def _patch_scan_cache_after_embed(self, deleted_old_sid, new_sid: int, title: str, artist: str, album: str, filename: str, lyric_lines: int):
+        cache = self.get_cached_scan()
+        if not cache:
+            return
+        songs = cache.get("songs", [])
+        if deleted_old_sid:
+            songs = [s for s in songs if s.get("songId") != int(deleted_old_sid)]
+        # Update existing or insert newly published track at top
+        existing = next((s for s in songs if s.get("songId") == int(new_sid)), None)
+        entry = {
+            "songId": int(new_sid),
+            "songName": title or Path(filename).stem,
+            "artist": artist or "未知歌手",
+            "album": album or "未知专辑",
+            "fileName": filename,
+            "fileSize": 0,
+            "picUrl": existing.get("picUrl", "") if existing else "",
+            "matchType": "unmatched",
+            "status": "cloud_private",
+            "lyricLines": lyric_lines,
+            "lyricInfo": f"{lyric_lines} 行滚动歌词" if lyric_lines else "已内嵌滚动歌词",
+        }
+        if existing:
+            existing.update(entry)
+        else:
+            songs.insert(0, entry)
+        cache["songs"] = songs
+        counts = {"official": 0, "cloud_private": 0, "missing": 0, "instrumental": 0}
+        for s in songs:
+            counts[s["status"]] = counts.get(s["status"], 0) + 1
+        cache["total"] = len(songs)
+        cache["counts"] = counts
+        vocal_total = max(1, len(songs) - counts["instrumental"])
+        cache["coverage"] = min(100.0, round((counts["official"] + counts["cloud_private"]) * 100.0 / vocal_total, 1))
+        self._save_scan_cache(cache)
+
+    def download_cloud_audio(self, cli: NeteaseEAPI, song_id: int) -> tuple[bytes, str]:
+        """Download the user's own cloud audio stream directly from NetEase Cloud Drive."""
+        u = cli.eapi_request("/api/song/enhance/player/url/v1", {
+            "ids": json.dumps([int(song_id)]), "level": "lossless", "encodeType": "flac",
+        })
+        d0 = (u.get("data") or [{}])[0]
+        if not d0.get("url"):
+            raise RuntimeError("无法拉取云盘原音源（请确认登录状态或改用本地文件）")
+        ext = (d0.get("type") or "mp3").lower().lstrip(".")
+        dl_url = d0["url"].replace("http://", "https://")
+        rr = requests.get(
+            dl_url,
+            headers={"User-Agent": "NeteaseMusicDesktop/3.1.41.205564", "Referer": "https://music.163.com/"},
+            timeout=(15, 120),
+        )
+        rr.raise_for_status()
+        return rr.content, ext
+
+    # --- Studio: Embed & Direct Upload (with optional cloud pull, playlist migration & old cleanup) ---
     def inspect_uploaded_audio(self, raw_bytes: bytes, filename: str):
         ext = Path(filename).suffix.lower().lstrip(".")
         meta = read_audio_metadata(raw_bytes, ext)
@@ -543,35 +620,47 @@ class LyricOSService:
             "hasCover": meta["has_cover"],
         }
 
-    def start_studio_upload(self, raw_bytes: bytes, filename: str, title: str, artist: str, album: str, lyrics: str, replace_old_sid=None, sync_playlists: bool = True, delete_old: bool = False):
+    def start_studio_upload(self, raw_bytes: bytes, filename: str, title: str, artist: str, album: str, lyrics: str, replace_old_sid=None, sync_playlists: bool = True, delete_old: bool = False, cloud_source_sid=None):
         if not self.get_session().get("logged_in"):
             raise RuntimeError("请先扫码登录网易云音乐")
+        if not raw_bytes and not (cloud_source_sid or replace_old_sid):
+            raise RuntimeError("请先拖入本地音频文件，或从云盘列表选择歌曲「内嵌替换」")
         tid = self._create_task("studio_upload", f"内嵌歌词直传：{title or filename}", total=100)
         threading.Thread(
             target=self._run_studio_upload,
-            args=(tid, raw_bytes, filename, title, artist, album, lyrics, replace_old_sid, sync_playlists, delete_old),
+            args=(tid, raw_bytes, filename, title, artist, album, lyrics, replace_old_sid, sync_playlists, delete_old, cloud_source_sid),
             daemon=True,
         ).start()
         return tid
 
-    def _run_studio_upload(self, tid: str, raw_bytes: bytes, filename: str, title: str, artist: str, album: str, lyrics: str, replace_old_sid, sync_playlists: bool, delete_old: bool):
+    def _run_studio_upload(self, tid: str, raw_bytes: bytes, filename: str, title: str, artist: str, album: str, lyrics: str, replace_old_sid, sync_playlists: bool, delete_old: bool, cloud_source_sid=None):
         try:
+            cli = self._new_client()
+            uid = self.user_info["uid"]
             ext = Path(filename).suffix.lower().lstrip(".")
-            self._update_task(tid, done=8, message="正在内存中无损内嵌歌词与标签...", log=f"源文件 {filename} ({len(raw_bytes)/1024/1024:.1f} MB)")
+
+            if not raw_bytes:
+                src_sid = int(cloud_source_sid or replace_old_sid)
+                self._update_task(tid, done=4, message="正在从你的网易云盘自动拉取原音源...", log=f"云盘直拉模式：拉取 songId={src_sid} 原音频")
+                raw_bytes, pulled_ext = self.download_cloud_audio(cli, src_sid)
+                ext = pulled_ext or ext or "mp3"
+                self._update_task(tid, done=8, message="已拉回云盘原音源，正在内嵌歌词...", log=f"已拉回云盘原音频（.{ext}，{len(raw_bytes)/1024/1024:.1f} MB）")
+            else:
+                self._update_task(tid, done=8, message="正在处理音频并内嵌歌词与标签...", log=f"源文件 {filename} ({len(raw_bytes)/1024/1024:.1f} MB)")
+
             lrc_clean = (lyrics or "").strip()
             if lrc_clean and not lrc_clean.endswith("\n"):
                 lrc_clean += "\n"
-            embedded = embed_lyrics_in_memory(raw_bytes, ext, lrc_clean, title, artist, album)
+            embedded, out_ext, converted = prepare_and_embed_audio(raw_bytes, ext, lrc_clean, title, artist, album)
+            if converted:
+                self._update_task(tid, done=12, message=f"已自动转换 .{ext} → .{out_ext.upper()} 并内嵌歌词", log=f"已通过 FFmpeg 将 .{ext} 自动转为 .{out_ext.upper()}（{len(embedded)/1024/1024:.1f} MB）并内嵌滚动歌词")
             md5 = hashlib.md5(embedded).hexdigest()
             size = len(embedded)
-            bitrate_chk = "999000" if ext == "flac" else "320000"
-            bitrate_info = "999" if ext == "flac" else "320"
-            ctype = "audio/flac" if ext == "flac" else "audio/mpeg"
+            bitrate_chk = "999000" if out_ext == "flac" else "320000"
+            bitrate_info = "999" if out_ext == "flac" else "320"
+            ctype = "audio/flac" if out_ext == "flac" else "audio/mpeg"
             safe_stem = re.sub(r'[\\/:*?"<>|]', "_", f"{title} - {artist}" if artist else title).strip() or Path(filename).stem
-            upload_fname = f"{safe_stem}.{ext}"
-
-            cli = self._new_client()
-            uid = self.user_info["uid"]
+            upload_fname = f"{safe_stem}.{out_ext}"
 
             self._update_task(tid, done=15, message="检查网易云盘秒传状态...", log=f"内嵌完成 MD5={md5[:10]}...")
             chk = cli.eapi_request("/api/cloud/upload/check", {
@@ -583,7 +672,7 @@ class LyricOSService:
 
             tok = cli.eapi_request("/api/nos/token/alloc", {
                 "bucket": "jd-musicrep-privatecloud-audio-public",
-                "ext": ext, "filename": safe_stem, "local": False, "nos_product": 3, "type": "audio", "md5": md5,
+                "ext": out_ext, "filename": safe_stem, "local": False, "nos_product": 3, "type": "audio", "md5": md5,
             })
             rt = tok.get("result") or {}
             bucket = rt.get("bucket") or "jd-musicrep-privatecloud-audio-public"
@@ -645,6 +734,12 @@ class LyricOSService:
                     deleted_old = old_id in (rdel.get("succIds") or [])
                     self._update_task(tid, log=f"清理旧无歌词副本 {old_id}: {'成功' if deleted_old else '跳过'}")
 
+            if lyric_ok:
+                self._patch_scan_cache_after_embed(
+                    int(replace_old_sid) if (replace_old_sid and deleted_old) else None,
+                    final_sid, title, artist, album, upload_fname, lyric_lines,
+                )
+
             self._update_task(
                 tid,
                 status="done",
@@ -699,11 +794,19 @@ class LyricOSService:
         try:
             uid = self.user_info["uid"]
             local_map = {}
+            local_stem_map = {}
+            ext_rank = {"flac": 0, "wav": 1, "mp3": 2, "m4a": 3, "aac": 4, "ogg": 5, "opus": 6, "wma": 7}
             if local_dir and os.path.isdir(local_dir):
                 for f in Path(local_dir).rglob("*"):
-                    if f.is_file() and f.suffix.lower() in (".flac", ".mp3"):
+                    fext = f.suffix.lower().lstrip(".")
+                    if f.is_file() and fext in ALL_SUPPORTED_AUDIO_EXTS:
                         local_map[f.name.lower()] = f
-                self._update_task(tid, log=f"扫描本地目录，索引 {len(local_map)} 个 MP3/FLAC 文件")
+                        sk = _norm(f.stem)
+                        if sk:
+                            prev = local_stem_map.get(sk)
+                            if not prev or ext_rank.get(fext, 99) < ext_rank.get(prev.suffix.lower().lstrip("."), 99):
+                                local_stem_map[sk] = f
+                self._update_task(tid, log=f"扫描本地目录，索引 {len(local_map)} 个音频文件")
 
             # Backup all playlists referencing any old_sid
             old_ids = {int(x["oldSongId"]) for x in items}
@@ -724,6 +827,7 @@ class LyricOSService:
                     self._update_task(tid, log=f"已自动备份 {len(affected_playlists)} 个关联歌单至 {bf.name}")
 
             uploaded = {}
+            failures = []
             up_lock = threading.Lock()
             done_cnt = [0]
 
@@ -742,47 +846,42 @@ class LyricOSService:
                     if not lrc:
                         lr = wcli.eapi_request("/api/song/lyric", {"id": target_id, "lv": -1, "tv": -1, "rv": -1})
                         lrc = ((lr.get("lrc") or {}).get("lyric") or "").strip()
+                        tlrc = ((lr.get("tlyric") or {}).get("lyric") or "").strip()
+                        if lrc and has_valid_translation(tlrc):
+                            lrc = merge_bilingual_lrc(lrc, tlrc, mode="inline").strip()
                     if len(lrc) < 20:
                         raise RuntimeError("目标曲目无有效歌词")
 
-                    # 2. Get audio bytes (local file first, else download from user's own cloud drive)
-                    src_p = local_map.get(fname.lower())
+                    # 2. Get audio bytes (local file by exact name or stem first, else download from user's cloud drive)
+                    src_p = local_map.get(fname.lower()) or local_stem_map.get(_norm(Path(fname).stem)) or local_stem_map.get(_norm(tname))
                     if src_p and src_p.exists():
                         raw_bytes = src_p.read_bytes()
                         ext = src_p.suffix.lower().lstrip(".")
                     else:
-                        u = wcli.eapi_request("/api/song/enhance/player/url/v1", {
-                            "ids": json.dumps([old_sid]), "level": "lossless", "encodeType": "flac",
-                        })
-                        d0 = (u.get("data") or [{}])[0]
-                        if not d0.get("url"):
-                            raise RuntimeError("未找到本地文件且无法拉取云盘原音源")
-                        ext = (d0.get("type") or "flac").lower()
-                        dl_url = d0["url"].replace("http://", "https://")
-                        rr = requests.get(dl_url, headers={"User-Agent": "NeteaseMusicDesktop/3.1.41.205564", "Referer": "https://music.163.com/"}, timeout=(15, 120))
-                        rr.raise_for_status()
-                        raw_bytes = rr.content
+                        raw_bytes, ext = self.download_cloud_audio(wcli, old_sid)
 
-                    embedded = embed_lyrics_in_memory(raw_bytes, ext, lrc + "\n", tname, tartist, talbum)
+                    embedded, out_ext, converted = prepare_and_embed_audio(raw_bytes, ext, lrc + "\n", tname, tartist, talbum)
+                    if converted:
+                        self._update_task(tid, log=f"自动转码 {tname}：.{ext} -> .{out_ext.upper()} 并内嵌歌词")
                     md5 = hashlib.md5(embedded).hexdigest()
                     size = len(embedded)
                     chk = wcli.eapi_request("/api/cloud/upload/check", {
-                        "bitrate": "999000" if ext == "flac" else "320000", "ext": "", "length": size, "md5": md5, "songId": "0", "version": 1,
+                        "bitrate": "999000" if out_ext == "flac" else "320000", "ext": "", "length": size, "md5": md5, "songId": "0", "version": 1,
                     })
                     tok = wcli.eapi_request("/api/nos/token/alloc", {
-                        "bucket": "jd-musicrep-privatecloud-audio-public", "ext": ext,
+                        "bucket": "jd-musicrep-privatecloud-audio-public", "ext": out_ext,
                         "filename": Path(fname).stem, "local": False, "nos_product": 3, "type": "audio", "md5": md5,
                     })
                     rt = tok["result"]
                     if chk.get("needUpload"):
-                        nos_upload_chunked(embedded, rt["bucket"], rt["objectKey"].replace("/", "%2F"), rt["token"], "audio/flac" if ext == "flac" else "audio/mpeg")
+                        nos_upload_chunked(embedded, rt["bucket"], rt["objectKey"].replace("/", "%2F"), rt["token"], "audio/flac" if out_ext == "flac" else "audio/mpeg")
                     del embedded
 
                     wcli2 = self._new_client()
                     info = wcli2.eapi_request("/api/upload/cloud/info/v2", {
-                        "md5": md5, "songid": str(chk["songId"]), "filename": f"{Path(fname).stem}.{ext}",
+                        "md5": md5, "songid": str(chk["songId"]), "filename": f"{Path(fname).stem}.{out_ext}",
                         "song": tname, "album": talbum, "artist": tartist,
-                        "bitrate": "999" if ext == "flac" else "320", "resourceId": str(rt["resourceId"]),
+                        "bitrate": "999" if out_ext == "flac" else "320", "resourceId": str(rt["resourceId"]),
                     }, timeout=60)
                     pub = wcli2.eapi_request("/api/cloud/pub/v2", {"songid": str(info["songId"])}, timeout=60)
                     new_sid = int((pub.get("privateCloud") or {}).get("songId") or info["songId"])
@@ -792,28 +891,30 @@ class LyricOSService:
                     self._update_task(tid, done=done_cnt[0], message=f"已上传 {done_cnt[0]}/{len(items)}：{tname}", log=f"上传成功 {tname} ({old_sid}->{new_sid})")
                 except Exception as e:
                     with up_lock:
+                        failures.append(f"{tname}: {e}")
                         done_cnt[0] += 1
                     self._update_task(tid, done=done_cnt[0], log=f"失败 {tname}: {e}")
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
                 list(ex.map(work, items))
 
-            # Verify lyrics in 2 rounds
-            self._update_task(tid, message="等待 18 秒后核验全部云端滚动歌词...")
-            time.sleep(18)
-            for rnd in (1, 2):
-                for oid, rec in uploaded.items():
-                    if rec["lyric_ok"]: continue
-                    clr = cli0.eapi_request("/api/cloud/lyric/get", {"userId": uid, "songId": rec["new_sid"], "lv": 0, "kv": 0, "tv": 0})
-                    gl = clr.get("lrc")
-                    if isinstance(gl, dict): gl = gl.get("lyric") or ""
-                    ok, lcnt, _ = has_real_lyrics(gl or "")
-                    if ok:
-                        rec["lyric_ok"] = True
-                        rec["lyric_lines"] = lcnt
-                rem = sum(1 for r in uploaded.values() if not r["lyric_ok"])
-                if rem == 0: break
-                if rnd == 1: time.sleep(20)
+            # Verify lyrics in 2 rounds (skip waiting if nothing uploaded)
+            if uploaded:
+                self._update_task(tid, message="等待 18 秒后核验全部云端滚动歌词...")
+                time.sleep(18)
+                for rnd in (1, 2):
+                    for oid, rec in uploaded.items():
+                        if rec["lyric_ok"]: continue
+                        clr = cli0.eapi_request("/api/cloud/lyric/get", {"userId": uid, "songId": rec["new_sid"], "lv": 0, "kv": 0, "tv": 0})
+                        gl = clr.get("lrc")
+                        if isinstance(gl, dict): gl = gl.get("lyric") or ""
+                        ok, lcnt, _ = has_real_lyrics(gl or "")
+                        if ok:
+                            rec["lyric_ok"] = True
+                            rec["lyric_lines"] = lcnt
+                    rem = sum(1 for r in uploaded.values() if not r["lyric_ok"])
+                    if rem == 0: break
+                    if rnd == 1: time.sleep(20)
 
             verified = {oid: r["new_sid"] for oid, r in uploaded.items() if r["lyric_ok"]}
             safe_del = set(verified.keys())
@@ -847,10 +948,21 @@ class LyricOSService:
                     time.sleep(0.4)
                 self._update_task(tid, log=f"已清理 {deleted_cnt} 个旧无歌词云盘副本")
 
+            if len(items) > 0 and len(verified) == 0:
+                first_err = failures[0] if failures else "云端暂未提取到滚动歌词"
+                final_status = "error"
+                final_msg = f"批量失败：0/{len(items)} 首成功（{first_err}）"
+            elif len(verified) < len(items):
+                final_status = "partial"
+                final_msg = f"部分完成：{len(verified)}/{len(items)} 首云端歌词验证通过，失败 {len(items) - len(verified)} 首，已清理旧副本 {deleted_cnt} 首"
+            else:
+                final_status = "done"
+                final_msg = f"批量完成：{len(verified)}/{len(items)} 首云端歌词验证通过，已清理旧副本 {deleted_cnt} 首"
+
             self._update_task(
-                tid, status="done", done=len(items),
-                message=f"批量完成：{len(verified)}/{len(items)} 首云端歌词验证通过，已清理旧副本 {deleted_cnt} 首",
-                result={"verified": len(verified), "total": len(items), "deletedOld": deleted_cnt},
+                tid, status=final_status, done=len(items),
+                message=final_msg,
+                result={"verified": len(verified), "total": len(items), "deletedOld": deleted_cnt, "failed": len(failures)},
             )
         except Exception as e:
             self._update_task(tid, status="error", message=f"批量任务异常: {e}", log=f"错误: {e}")

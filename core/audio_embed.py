@@ -1,10 +1,115 @@
+import json
+import os
+import shutil
 import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+SUPPORTED_DIRECT_EXTS = {"mp3", "flac"}
+SUPPORTED_LOSSLESS_CONVERT_EXTS = {"wav", "aiff", "aif", "ape", "wv", "alac"}
+SUPPORTED_LOSSY_CONVERT_EXTS = {"aac", "m4a", "mp4", "ogg", "oga", "opus", "wma", "amr", "webm"}
+ALL_SUPPORTED_AUDIO_EXTS = SUPPORTED_DIRECT_EXTS | SUPPORTED_LOSSLESS_CONVERT_EXTS | SUPPORTED_LOSSY_CONVERT_EXTS
+
+_FFMPEG_CACHE = {"checked": False, "path": None}
+
+
+def find_ffmpeg() -> str | None:
+    """Locate a working ffmpeg executable (PATH, project bin/, or common installed locations)."""
+    if _FFMPEG_CACHE["checked"]:
+        return _FFMPEG_CACHE["path"]
+
+    candidates = []
+    env_ff = os.environ.get("LYRICOS_FFMPEG")
+    if env_ff:
+        candidates.append(env_ff)
+
+    which_ff = shutil.which("ffmpeg")
+    if which_ff:
+        candidates.append(which_ff)
+
+    # Project-local portable ffmpeg
+    proj_root = Path(__file__).resolve().parent.parent
+    candidates.extend([
+        str(proj_root / "bin" / "ffmpeg.exe"),
+        str(proj_root / "bin" / "ffmpeg"),
+    ])
+
+    # Common Windows / macOS / Linux installation locations (including creative suites)
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        user_prof = os.environ.get("USERPROFILE", "")
+        candidates.extend([
+            r"D:\Programs\ffmpeg\bin\ffmpeg.exe",
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
+            r"D:\Krita (x64)\bin\ffmpeg.exe",
+            r"C:\Program Files\Krita (x64)\bin\ffmpeg.exe",
+            r"D:\Topaz\Topaz Video AI\ffmpeg.exe",
+            r"C:\Program Files\Topaz Labs LLC\Topaz Video AI\ffmpeg.exe",
+            os.path.join(user_prof, "scoop", "shims", "ffmpeg.exe"),
+            r"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
+        ])
+        if local_app:
+            winget_links = os.path.join(local_app, "Microsoft", "WinGet", "Links", "ffmpeg.exe")
+            candidates.append(winget_links)
+    else:
+        candidates.extend([
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg",
+        ])
+
+    found = None
+    for c in candidates:
+        if c and os.path.isfile(c):
+            found = c
+            break
+
+    _FFMPEG_CACHE["checked"] = True
+    _FFMPEG_CACHE["path"] = found
+    return found
+
+
+def detect_real_ext(raw: bytes, fallback_ext: str) -> str:
+    """Detect actual container/codec from magic bytes to protect against misnamed files."""
+    ext = (fallback_ext or "").lower().lstrip(".")
+    if len(raw) >= 4:
+        if raw[:4] == b"fLaC":
+            return "flac"
+        if raw[:4] == b"RIFF" and len(raw) >= 12 and raw[8:12] == b"WAVE":
+            return "wav"
+        if raw[:4] == b"OggS":
+            return "ogg"
+        if len(raw) >= 8 and raw[4:8] == b"ftyp":
+            return "m4a"
+        if raw[:3] == b"ID3":
+            # Check what follows the ID3v2 header (could be MP3 or ID3-tagged ADTS AAC)
+            if len(raw) >= 10:
+                sz = _from_synchsafe(raw[6:10])
+                skip = 10 + sz
+                if skip + 2 <= len(raw):
+                    b0, b1 = raw[skip], raw[skip + 1]
+                    if b0 == 0xFF and (b1 & 0xF6) == 0xF0:
+                        return "aac"
+            return "mp3"
+        # Raw ADTS AAC frame sync: 12-bit 0xFFF, layer bits (bits 1-2 of byte 1) == 00
+        if raw[0] == 0xFF and (raw[1] & 0xF6) == 0xF0:
+            return "aac"
+        # Raw MPEG Audio Layer 3 frame sync: 11-bit sync + layer != 00
+        if raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0 and (raw[1] & 0x06) != 0x00:
+            return "mp3"
+    return ext
+
 
 def _synchsafe(n: int) -> bytes:
     return bytes([(n >> 21) & 0x7f, (n >> 14) & 0x7f, (n >> 7) & 0x7f, n & 0x7f])
 
+
 def _from_synchsafe(b: bytes) -> int:
     return ((b[0] & 0x7f) << 21) | ((b[1] & 0x7f) << 14) | ((b[2] & 0x7f) << 7) | (b[3] & 0x7f)
+
 
 def _decode_id3_text(content: bytes) -> str:
     if not content:
@@ -20,20 +125,64 @@ def _decode_id3_text(content: bytes) -> str:
         pass
     return ""
 
+
 def _make_id3_text(fid: str, text: str) -> bytes:
     payload = b"\x01" + text.encode("utf-16")
     return fid.encode("ascii") + struct.pack(">I", len(payload)) + b"\x00\x00" + payload
+
 
 def _make_id3_uslt(text: str, lang: str = "zho") -> bytes:
     desc = b"\xff\xfe\x00\x00"
     payload = b"\x01" + lang.encode("ascii")[:3] + desc + text.encode("utf-16")
     return b"USLT" + struct.pack(">I", len(payload)) + b"\x00\x00" + payload
 
+
+def _probe_metadata_with_ffmpeg(raw: bytes, ext: str) -> dict:
+    meta = {"title": "", "artist": "", "album": "", "lyrics": "", "has_cover": False}
+    ff = find_ffmpeg()
+    if not ff:
+        return meta
+    ffprobe = str(Path(ff).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe"))
+    if not os.path.isfile(ffprobe):
+        return meta
+    try:
+        with tempfile.TemporaryDirectory(prefix="lyricos_probe_") as td:
+            inp = os.path.join(td, f"in.{ext or 'bin'}")
+            with open(inp, "wb") as f:
+                f.write(raw)
+            kwargs = {"capture_output": True, "timeout": 15}
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            res = subprocess.run(
+                [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", inp],
+                **kwargs,
+            )
+            if res.returncode != 0:
+                return meta
+            info = json.loads(res.stdout.decode("utf-8", errors="ignore") or "{}")
+            tags = {k.lower(): str(v) for k, v in ((info.get("format") or {}).get("tags") or {}).items()}
+            for st in (info.get("streams") or []):
+                if (st.get("disposition") or {}).get("attached_pic"):
+                    meta["has_cover"] = True
+                for k, v in (st.get("tags") or {}).items():
+                    tags.setdefault(k.lower(), str(v))
+            meta["title"] = tags.get("title", "")
+            meta["artist"] = tags.get("artist", "") or tags.get("album_artist", "")
+            meta["album"] = tags.get("album", "")
+            for lk in ("lyrics", "lyrics-zho", "lyrics-eng", "lyrics-xxx", "unsyncedlyrics", "©lyr"):
+                if tags.get(lk):
+                    meta["lyrics"] = tags[lk]
+                    break
+    except Exception:
+        pass
+    return meta
+
+
 def read_audio_metadata(raw: bytes, ext: str) -> dict:
-    ext = ext.lower().lstrip(".")
+    real_ext = detect_real_ext(raw, ext)
     meta = {"title": "", "artist": "", "album": "", "lyrics": "", "has_cover": False}
     try:
-        if ext == "mp3" and raw[:3] == b"ID3" and len(raw) >= 10:
+        if real_ext == "mp3" and raw[:3] == b"ID3" and len(raw) >= 10:
             ver = raw[3]
             sz = _from_synchsafe(raw[6:10])
             data = raw[10:10 + min(sz, 4 * 1024 * 1024)]
@@ -62,7 +211,7 @@ def read_audio_metadata(raw: bytes, ext: str) -> dict:
                         idx = rest.find(b"\x00")
                         lrc_b = rest[idx+1:] if idx != -1 else rest
                         meta["lyrics"] = lrc_b.decode("utf-8" if enc == 3 else "latin1", errors="ignore").strip("\x00")
-        elif ext == "flac" and raw[:4] == b"fLaC":
+        elif real_ext == "flac" and raw[:4] == b"fLaC":
             pos = 4
             while pos + 4 <= len(raw):
                 hdr = raw[pos:pos+4]
@@ -94,9 +243,12 @@ def read_audio_metadata(raw: bytes, ext: str) -> dict:
                             elif ku == "ALBUM": meta["album"] = v
                             elif ku in ("LYRICS", "UNSYNCEDLYRICS"): meta["lyrics"] = v
                 if is_last: break
+        else:
+            return _probe_metadata_with_ffmpeg(raw, real_ext)
     except Exception:
         pass
     return meta
+
 
 def embed_mp3_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album: str) -> bytes:
     preserved_frames = []
@@ -129,6 +281,7 @@ def embed_mp3_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album
     frames.extend(preserved_frames)
     blob = b"".join(frames)
     return b"ID3\x03\x00\x00" + _synchsafe(len(blob)) + blob + audio
+
 
 def embed_flac_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album: str) -> bytes:
     if raw[:4] != b"fLaC":
@@ -202,10 +355,81 @@ def embed_flac_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, albu
     out.extend(audio_frames)
     return bytes(out)
 
+
+def convert_audio_via_ffmpeg(raw: bytes, src_ext: str, target_ext: str) -> bytes:
+    """Convert non-MP3/FLAC audio (e.g. .aac/.m4a/.wav/.ogg) to MP3 (320k) or FLAC using FFmpeg."""
+    ff = find_ffmpeg()
+    if not ff:
+        raise ValueError(
+            f".{src_ext} 格式需通过 FFmpeg 转为 {target_ext.upper()} 才能让网易云盘提取内嵌歌词，"
+            f"但当前未检测到 FFmpeg。请安装 FFmpeg（winget install Gyan.FFmpeg）或先转为 MP3/FLAC 后重试"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="lyricos_conv_") as td:
+        in_path = os.path.join(td, f"source.{src_ext or 'bin'}")
+        out_path = os.path.join(td, f"converted.{target_ext}")
+        with open(in_path, "wb") as f:
+            f.write(raw)
+
+        if target_ext == "flac":
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", in_path, "-map", "0:a:0", "-c:a", "flac", out_path]
+        else:
+            # Preserve embedded album cover (attached_pic) if present in containers like .m4a
+            cmd = [
+                ff, "-y", "-hide_banner", "-loglevel", "error", "-i", in_path,
+                "-map", "0:a:0", "-map", "0:v:0?",
+                "-c:a", "libmp3lame", "-b:a", "320k", "-c:v", "copy",
+                "-id3v2_version", "3", out_path,
+            ]
+
+        kwargs = {"capture_output": True, "timeout": 180}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        res = subprocess.run(cmd, **kwargs)
+        if res.returncode != 0 or not os.path.isfile(out_path):
+            # Retry audio-only if cover stream mapping failed on unusual container
+            if target_ext == "mp3":
+                cmd_fallback = [
+                    ff, "-y", "-hide_banner", "-loglevel", "error", "-i", in_path,
+                    "-vn", "-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3", out_path,
+                ]
+                res2 = subprocess.run(cmd_fallback, **kwargs)
+                if res2.returncode == 0 and os.path.isfile(out_path):
+                    return Path(out_path).read_bytes()
+                err_txt = (res2.stderr or res.stderr).decode("utf-8", errors="ignore").strip()
+            else:
+                err_txt = res.stderr.decode("utf-8", errors="ignore").strip()
+            raise RuntimeError(f"FFmpeg 转换 .{src_ext} -> .{target_ext} 失败: {err_txt or '未知错误'}")
+
+        return Path(out_path).read_bytes()
+
+
+def prepare_and_embed_audio(raw: bytes, ext: str, lyrics_text: str, title: str, artist: str, album: str) -> tuple[bytes, str, bool]:
+    """
+    Prepare audio and embed rolling lyrics for NetEase Cloud Drive.
+    - MP3 / FLAC: lossless direct in-memory tag embedding (zero re-encoding)
+    - WAV / AIFF / APE / ALAC: lossless FFmpeg conversion to FLAC + Vorbis LYRICS
+    - AAC / M4A / OGG / OPUS / WMA: FFmpeg conversion to 320kbps MP3 (preserving cover) + ID3v2.3 USLT
+    Returns: (embedded_bytes, output_ext, was_converted)
+    """
+    real_ext = detect_real_ext(raw, ext)
+    if real_ext == "mp3":
+        return embed_mp3_bytes(raw, lyrics_text, title, artist, album), "mp3", False
+    if real_ext == "flac":
+        return embed_flac_bytes(raw, lyrics_text, title, artist, album), "flac", False
+
+    if real_ext in SUPPORTED_LOSSLESS_CONVERT_EXTS:
+        flac_bytes = convert_audio_via_ffmpeg(raw, real_ext, "flac")
+        return embed_flac_bytes(flac_bytes, lyrics_text, title, artist, album), "flac", True
+
+    if real_ext in SUPPORTED_LOSSY_CONVERT_EXTS or real_ext:
+        mp3_bytes = convert_audio_via_ffmpeg(raw, real_ext, "mp3")
+        return embed_mp3_bytes(mp3_bytes, lyrics_text, title, artist, album), "mp3", True
+
+    raise ValueError(f"不支持的音频格式（收到 .{ext}）")
+
+
 def embed_lyrics_in_memory(raw: bytes, ext: str, lyrics_text: str, title: str, artist: str, album: str) -> bytes:
-    ext = ext.lower().lstrip(".")
-    if ext == "mp3":
-        return embed_mp3_bytes(raw, lyrics_text, title, artist, album)
-    if ext == "flac":
-        return embed_flac_bytes(raw, lyrics_text, title, artist, album)
-    raise ValueError(f"当前仅支持 MP3 / FLAC 无损内嵌歌词（收到 .{ext}）")
+    """Backward-compatible wrapper returning embedded audio bytes."""
+    data, _, _ = prepare_and_embed_audio(raw, ext, lyrics_text, title, artist, album)
+    return data
