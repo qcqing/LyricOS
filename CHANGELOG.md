@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范：`主版本号.次版本号.修订号`。
 
+## [v1.1.1] - 2026-12-20
+### 问题修复
+- **修复 Windows 双击 `启动 LyricOS.bat` 无法启动/闪退**：
+  - 将批处理文件修正为严格 Windows CRLF (`\r\n`) 行尾（无 BOM UTF-8），并新增 `.gitattributes` 锁定 `*.bat` 为 CRLF、`*.sh` 为 LF，防止 Git 打包或跨平台拉取再次破坏行尾。
+  - 拆分 `PY_EXE` / `PY_ARGS` 并全程双引号包裹路径，修复路径含空格（如 `D:\Blender Foundation\...`）时启动失败的问题。
+  - 增强自动探测逻辑：支持自动发现系统 Python 安装目录与任意版本 Blender 内置 Python（优先选用最新版本）。
+- **增强 Python 3.9 兼容性**：为新增类型标注模块补齐 `from __future__ import annotations`，确保 Python 3.9+ 环境均可直接运行。
+
 ## [v1.1.0] - 2026-12-20
 ### 新增功能
 - **3D 磨砂玻璃物理惯性动效**：首页 3D 空间卡片轮播重构为常驻 DOM + 60fps 耦合阻尼弹簧物理引擎，支持三块玻璃阶梯式左右惯性晃动、鼠标直接拖拽跟手滑动、指针悬停视差微晃与斜向动态玻璃高光带（静止自动休眠零 CPU 占用）。
