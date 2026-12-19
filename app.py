@@ -132,6 +132,8 @@ class LyricOSHandler(BaseHTTPRequestHandler):
             if fp.suffix == ".js": ctype = "application/javascript; charset=utf-8"
             elif fp.suffix == ".css": ctype = "text/css; charset=utf-8"
             elif fp.suffix == ".html": ctype = "text/html; charset=utf-8"
+            elif fp.suffix == ".svg": ctype = "image/svg+xml"
+            elif fp.suffix == ".ico": ctype = "image/x-icon"
             return self._send_bytes(fp.read_bytes(), ctype or "application/octet-stream")
         except Exception as e:
             return self._send_json({"error": str(e)}, status=500)
