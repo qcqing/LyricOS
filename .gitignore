@@ -1,5 +1,6 @@
-# Runtime user data, cookies & backups (NEVER commit)
+# Runtime user data, cookies, backups & local release zips (NEVER commit)
 data/
+releases/
 *.cookie
 session.json
 

@@ -15,6 +15,8 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent
 WEB_DIR = ROOT_DIR / "web"
 DATA_DIR = ROOT_DIR / "data"
+VERSION_FILE = ROOT_DIR / "VERSION"
+APP_VERSION = VERSION_FILE.read_text(encoding="utf-8").strip() if VERSION_FILE.exists() else "1.0.0"
 
 from core.cloud_service import LyricOSService, shift_lrc_timestamps
 from core.audio_embed import embed_lyrics_in_memory
@@ -73,7 +75,7 @@ class LyricOSHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/health":
-                return self._send_json({"ok": True, "app": "LyricOS", "version": "1.0.0"})
+                return self._send_json({"ok": True, "app": "LyricOS", "version": APP_VERSION})
 
             if path == "/api/auth/session":
                 return self._send_json(SERVICE.get_session())

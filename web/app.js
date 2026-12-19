@@ -970,6 +970,12 @@ function escapeHtml(s) {
 // ==================== Bootstrap ====================
 (async function init() {
   renderCarousel();
+  try {
+    const h = await apiGet("/api/health");
+    if (h.version && $("versionChip")) {
+      $("versionChip").textContent = `LyricOS v${h.version}`;
+    }
+  } catch (e) {}
   await loadSession();
   await loadCachedScan();
   await refreshBackups();
