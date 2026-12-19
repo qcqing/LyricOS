@@ -1,0 +1,18 @@
+# Runtime user data, cookies & backups (NEVER commit)
+data/
+*.cookie
+session.json
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
