@@ -2,6 +2,11 @@
 
 本项目遵循 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范：`主版本号.次版本号.修订号`。
 
+## [v1.2.1] - 2026-12-22
+### 问题修复
+- **修复服务重启偶发网络抖动导致假性掉登录（提交上传报 500）**：启动校验本地 `data/session.json` 增加重试，并在 `get_session()` 中新增基于本地凭证的按需自动恢复机制，彻底避免有效登录态被卡死在未登录状态。
+- **规范未登录 `401` 响应与前端自动引导**：`/api/studio/upload` 与 `/api/batch/embed` 未登录时返回标准 `401` 并记录服务端异常详情，前端收到 `401` 自动刷新登录态并弹出扫码窗；二进制提交显式携带 `Content-Type: application/octet-stream`，并清理客户端断开连接时的 `ConnectionResetError` 噪音堆栈。
+
 ## [v1.2.0] - 2026-12-22
 ### 新增功能
 - **全新「手动打轴」工作台（Tap-to-Sync Studio）**：

@@ -1543,9 +1543,14 @@ $("stExportLocalBtn").addEventListener("click", async () => {
       coverBase64: cov.coverBase64,
       coverMime: cov.coverMime,
     };
-    const resp = await fetch("/api/studio/export", { method: "POST", body: buildFramedBinary(meta, buf) });
+    const resp = await fetch("/api/studio/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: buildFramedBinary(meta, buf),
+    });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
+      if (resp.status === 401) { loadSession(); openQrModal(); }
       throw new Error(err.error || `HTTP ${resp.status}`);
     }
     const outExt = resp.headers.get("X-Output-Ext") || fname.split(".").pop().toLowerCase();
@@ -1594,8 +1599,17 @@ $("stUploadCloudBtn").addEventListener("click", async () => {
       coverBase64: cov.coverBase64,
       coverMime: cov.coverMime,
     };
-    const resp = await fetch("/api/studio/upload", { method: "POST", body: buildFramedBinary(meta, buf) });
-    const data = await resp.json();
+    const resp = await fetch("/api/studio/upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: buildFramedBinary(meta, buf),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) {
+      loadSession();
+      openQrModal();
+      throw new Error(data.error || "登录状态已失效，请重新扫码登录网易云音乐");
+    }
     if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
     toast(state.studioFile ? "已开始内嵌并直传云盘，请在任务面板查看实时进度" : "已开始云盘拉取 → 内嵌歌词 → 自动替换，请在任务面板查看进度");
     switchTab("tasks");

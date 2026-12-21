@@ -123,16 +123,18 @@ class LyricOSService:
         self.audio_cache = OrderedDict()  # song_id -> (bytes, content_type, ext)
         self.replaced_id_map = {}         # old_song_id -> latest_new_song_id
         self.user_info = None
+        self._last_session_try = 0.0
         self._load_existing_session()
 
     def _new_client(self) -> NeteaseEAPI:
         return NeteaseEAPI(cookie_file=self.cookie_file)
 
     def _load_existing_session(self):
+        self._last_session_try = time.time()
         if os.path.exists(self.cookie_file):
             try:
                 cli = self._new_client()
-                acc = cli.eapi_request("/api/nuser/account/get", {}, timeout=12, retries=1)
+                acc = cli.eapi_request("/api/nuser/account/get", {}, timeout=15, retries=2)
                 profile = acc.get("profile") or {}
                 if profile.get("userId"):
                     self.user_info = {
@@ -141,12 +143,21 @@ class LyricOSService:
                         "nickname": profile.get("nickname", ""),
                         "avatarUrl": profile.get("avatarUrl", ""),
                     }
-            except Exception:
+                    return
+            except Exception as e:
+                print(f"[LyricOS] 恢复本地登录态暂未成功（稍后将自动重试）: {e}", flush=True)
                 self.user_info = None
 
     def get_session(self):
         if self.user_info and self.user_info.get("logged_in"):
             return self.user_info
+        # Self-heal: if session.json exists on disk (e.g. transient startup network hiccup), retry restoring it
+        if os.path.exists(self.cookie_file) and (time.time() - self._last_session_try) >= 3.0:
+            with self.lock:
+                if not (self.user_info and self.user_info.get("logged_in")) and (time.time() - self._last_session_try) >= 3.0:
+                    self._load_existing_session()
+            if self.user_info and self.user_info.get("logged_in"):
+                return self.user_info
         return {"logged_in": False, "uid": None, "nickname": "", "avatarUrl": ""}
 
     def logout(self):

@@ -35,12 +35,21 @@ class LyricOSHandler(BaseHTTPRequestHandler):
         sys.stdout.write(f"[LyricOS] {msg}\n")
         sys.stdout.flush()
 
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            pass
+
     def _send_json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if status >= 500:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
@@ -287,6 +296,8 @@ class LyricOSHandler(BaseHTTPRequestHandler):
 
             if path == "/api/studio/upload":
                 meta, raw = self._read_framed_binary()
+                if not SERVICE.get_session().get("logged_in"):
+                    return self._send_json({"error": "登录状态已失效，请重新扫码登录网易云音乐"}, status=401)
                 fname = meta.get("filename") or "audio.mp3"
                 cover_bytes, cover_mime = self._decode_cover_meta(meta)
                 tid = SERVICE.start_studio_upload(
@@ -307,6 +318,8 @@ class LyricOSHandler(BaseHTTPRequestHandler):
 
             if path == "/api/batch/embed":
                 body = self._read_json_body()
+                if not SERVICE.get_session().get("logged_in"):
+                    return self._send_json({"error": "登录状态已失效，请重新扫码登录网易云音乐"}, status=401)
                 tid = SERVICE.start_batch_embed_reupload(
                     items=body.get("items") or [],
                     local_dir=body.get("localDir") or "",
@@ -317,6 +330,8 @@ class LyricOSHandler(BaseHTTPRequestHandler):
 
             return self._send_json({"error": "Not found"}, status=404)
         except Exception as e:
+            sys.stdout.write(f"[LyricOS] POST {path} ERROR: {e}\n")
+            sys.stdout.flush()
             return self._send_json({"error": str(e)}, status=500)
 
 
