@@ -252,7 +252,63 @@ def read_audio_metadata(raw: bytes, ext: str) -> dict:
     return meta
 
 
-def embed_mp3_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album: str) -> bytes:
+def _detect_image_info(img: bytes, fallback_mime: str = "") -> tuple[str, int, int]:
+    """Detect JPEG/PNG MIME type and pixel dimensions from raw image bytes."""
+    if not img:
+        return "", 0, 0
+    if img[:8] == b"\x89PNG\r\n\x1a\n" and len(img) >= 24:
+        w, h = struct.unpack(">II", img[16:24])
+        return "image/png", w, h
+    if img[:2] == b"\xff\xd8":
+        w, h = 0, 0
+        pos = 2
+        n = len(img)
+        while pos + 4 < n:
+            if img[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < n and img[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = img[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", img[pos:pos + 2])[0]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3) and pos + 7 <= n:
+                h, w = struct.unpack(">HH", img[pos + 3:pos + 7])
+                break
+            pos += max(2, seg_len)
+        return "image/jpeg", w, h
+    return (fallback_mime or "image/jpeg"), 0, 0
+
+
+def _make_id3_apic(cover_bytes: bytes, cover_mime: str = "") -> bytes:
+    mime, _, _ = _detect_image_info(cover_bytes, cover_mime)
+    payload = b"\x00" + mime.encode("ascii") + b"\x00\x03\x00" + cover_bytes
+    return b"APIC" + struct.pack(">I", len(payload)) + b"\x00\x00" + payload
+
+
+def _make_flac_picture_block(cover_bytes: bytes, cover_mime: str = "") -> bytes:
+    mime, w, h = _detect_image_info(cover_bytes, cover_mime)
+    mime_b = mime.encode("ascii")
+    body = bytearray()
+    body.extend(struct.pack(">I", 3))  # Front Cover
+    body.extend(struct.pack(">I", len(mime_b)))
+    body.extend(mime_b)
+    body.extend(struct.pack(">I", 0))  # Empty description
+    body.extend(struct.pack(">IIII", w, h, 24, 0))
+    body.extend(struct.pack(">I", len(cover_bytes)))
+    body.extend(cover_bytes)
+    if len(body) >= 0xFFFFFF:
+        raise ValueError("封面图片体积过大（超过 16MB FLAC 标签上限），请换用更小的图片")
+    return bytes(body)
+
+
+def embed_mp3_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album: str, cover_bytes: bytes | None = None, cover_mime: str = "") -> bytes:
     preserved_frames = []
     audio = raw
     if raw[:3] == b"ID3" and len(raw) >= 10:
@@ -273,19 +329,22 @@ def embed_mp3_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album
                 if fsz <= 0 or pos + fsz > len(tag_data): break
                 fbody = tag_data[pos:pos + fsz]
                 pos += fsz
-                if fid == b"APIC":
+                if fid == b"APIC" and not cover_bytes:
                     preserved_frames.append(b"APIC" + struct.pack(">I", len(fbody)) + b"\x00\x00" + fbody)
     frames = []
     if title: frames.append(_make_id3_text("TIT2", title))
     if artist: frames.append(_make_id3_text("TPE1", artist))
     if album: frames.append(_make_id3_text("TALB", album))
     if lyrics_text: frames.append(_make_id3_uslt(lyrics_text, lang="zho"))
-    frames.extend(preserved_frames)
+    if cover_bytes:
+        frames.append(_make_id3_apic(cover_bytes, cover_mime))
+    else:
+        frames.extend(preserved_frames)
     blob = b"".join(frames)
     return b"ID3\x03\x00\x00" + _synchsafe(len(blob)) + blob + audio
 
 
-def embed_flac_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album: str) -> bytes:
+def embed_flac_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, album: str, cover_bytes: bytes | None = None, cover_mime: str = "") -> bytes:
     if raw[:4] != b"fLaC":
         raise ValueError("不是有效的 FLAC 音频文件")
     pos = 4
@@ -329,6 +388,8 @@ def embed_flac_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, albu
                 comments.append(cstr)
         elif btype == 1:
             continue
+        elif btype == 6 and cover_bytes:
+            continue
         else:
             new_blocks.append((btype, body))
 
@@ -347,6 +408,8 @@ def embed_flac_bytes(raw: bytes, lyrics_text: str, title: str, artist: str, albu
         vc.extend(cb)
 
     final_blocks = [new_blocks[0], (4, bytes(vc))] + new_blocks[1:]
+    if cover_bytes:
+        final_blocks.append((6, _make_flac_picture_block(cover_bytes, cover_mime)))
     out = bytearray(b"fLaC")
     for idx, (btype, body) in enumerate(final_blocks):
         is_last = 0x80 if idx == len(final_blocks) - 1 else 0
@@ -406,32 +469,32 @@ def convert_audio_via_ffmpeg(raw: bytes, src_ext: str, target_ext: str) -> bytes
         return Path(out_path).read_bytes()
 
 
-def prepare_and_embed_audio(raw: bytes, ext: str, lyrics_text: str, title: str, artist: str, album: str) -> tuple[bytes, str, bool]:
+def prepare_and_embed_audio(raw: bytes, ext: str, lyrics_text: str, title: str, artist: str, album: str, cover_bytes: bytes | None = None, cover_mime: str = "") -> tuple[bytes, str, bool]:
     """
-    Prepare audio and embed rolling lyrics for NetEase Cloud Drive.
+    Prepare audio and embed rolling lyrics (and optional custom cover image) for NetEase Cloud Drive / local playback.
     - MP3 / FLAC: lossless direct in-memory tag embedding (zero re-encoding)
-    - WAV / AIFF / APE / ALAC: lossless FFmpeg conversion to FLAC + Vorbis LYRICS
-    - AAC / M4A / OGG / OPUS / WMA: FFmpeg conversion to 320kbps MP3 (preserving cover) + ID3v2.3 USLT
+    - WAV / AIFF / APE / ALAC: lossless FFmpeg conversion to FLAC + Vorbis LYRICS (+ PICTURE)
+    - AAC / M4A / OGG / OPUS / WMA: FFmpeg conversion to 320kbps MP3 + ID3v2.3 USLT (+ APIC)
     Returns: (embedded_bytes, output_ext, was_converted)
     """
     real_ext = detect_real_ext(raw, ext)
     if real_ext == "mp3":
-        return embed_mp3_bytes(raw, lyrics_text, title, artist, album), "mp3", False
+        return embed_mp3_bytes(raw, lyrics_text, title, artist, album, cover_bytes, cover_mime), "mp3", False
     if real_ext == "flac":
-        return embed_flac_bytes(raw, lyrics_text, title, artist, album), "flac", False
+        return embed_flac_bytes(raw, lyrics_text, title, artist, album, cover_bytes, cover_mime), "flac", False
 
     if real_ext in SUPPORTED_LOSSLESS_CONVERT_EXTS:
         flac_bytes = convert_audio_via_ffmpeg(raw, real_ext, "flac")
-        return embed_flac_bytes(flac_bytes, lyrics_text, title, artist, album), "flac", True
+        return embed_flac_bytes(flac_bytes, lyrics_text, title, artist, album, cover_bytes, cover_mime), "flac", True
 
     if real_ext in SUPPORTED_LOSSY_CONVERT_EXTS or real_ext:
         mp3_bytes = convert_audio_via_ffmpeg(raw, real_ext, "mp3")
-        return embed_mp3_bytes(mp3_bytes, lyrics_text, title, artist, album), "mp3", True
+        return embed_mp3_bytes(mp3_bytes, lyrics_text, title, artist, album, cover_bytes, cover_mime), "mp3", True
 
     raise ValueError(f"不支持的音频格式（收到 .{ext}）")
 
 
-def embed_lyrics_in_memory(raw: bytes, ext: str, lyrics_text: str, title: str, artist: str, album: str) -> bytes:
+def embed_lyrics_in_memory(raw: bytes, ext: str, lyrics_text: str, title: str, artist: str, album: str, cover_bytes: bytes | None = None, cover_mime: str = "") -> bytes:
     """Backward-compatible wrapper returning embedded audio bytes."""
-    data, _, _ = prepare_and_embed_audio(raw, ext, lyrics_text, title, artist, album)
+    data, _, _ = prepare_and_embed_audio(raw, ext, lyrics_text, title, artist, album, cover_bytes, cover_mime)
     return data

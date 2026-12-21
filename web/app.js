@@ -12,6 +12,8 @@ const state = {
   studioCloudSource: null, // {songId, songName, fileName, artist, album}
   studioOrigLrc: "",
   studioTransLrc: "",
+  customCover: null, // { dataUrl, mime, name, sizeKb, width, height }
+  customCoverEnabled: false,
   matchTargetCloudSong: null,
   batchQueue: [], // [{oldSongId, targetId, targetName, targetArtist, targetAlbum, fileName}]
   tasks: [],
@@ -59,6 +61,7 @@ function buildFramedBinary(metaObj, audioArrayBuffer) {
 
 // ==================== Navigation ====================
 function switchTab(tab) {
+  const prevTab = state.activeTab;
   state.activeTab = tab;
   document.querySelectorAll(".nav-pill").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tab);
@@ -66,7 +69,19 @@ function switchTab(tab) {
   document.querySelectorAll(".view").forEach((v) => {
     v.classList.toggle("active", v.id === `view-${tab}`);
   });
+  if (prevTab === "timer" && tab !== "timer") {
+    pauseTimerAudio();
+  }
   if (tab === "library") renderLibrary();
+  if (tab === "timer") {
+    renderTimerCloudList();
+    if (timerState.lines.length === 0 && $("stLrcEditor").value.trim()) {
+      syncStudioToTimer(true);
+    } else if (timerState.sourceType === "none" && (state.studioFile || getEffectiveCloudSourceId())) {
+      syncStudioToTimer(true);
+    }
+    requestAnimationFrame(() => drawTimerWaveform());
+  }
   if (tab === "tasks") {
     refreshTasks();
     refreshBackups();
@@ -798,6 +813,7 @@ async function loadCachedScan() {
       state.scan = res.cache;
       renderDashboard();
       renderLibrary();
+      renderTimerCloudList();
     } else {
       renderCarousel();
       renderHealthGlassDeck();
@@ -944,11 +960,22 @@ function renderLibrary() {
           <button class="tbl-btn" data-act="preview">看词</button>
           <button class="tbl-btn ${song.status === "missing" ? "emerald" : ""}" data-act="match">匹配纠正</button>
           <button class="tbl-btn" data-act="studio">内嵌替换</button>
+          <button class="tbl-btn" data-act="timer" title="载入此曲云盘音频与歌词，手动按键打轴">打轴</button>
         </div>
       </td>
     `;
     tr.querySelector('[data-act="preview"]').addEventListener("click", () => openLyricModal(song.songId, song.songName, song.artist));
     tr.querySelector('[data-act="match"]').addEventListener("click", () => openMatchModal(song));
+    tr.querySelector('[data-act="timer"]').addEventListener("click", () => {
+      switchTab("timer");
+      loadTimerCloudSong({
+        songId: song.songId,
+        songName: song.songName,
+        fileName: song.fileName || `${song.songName}.mp3`,
+        artist: song.artist === "未知歌手" ? "" : song.artist,
+        album: song.album === "未知专辑" ? "" : song.album,
+      }, true);
+    });
     tr.querySelector('[data-act="studio"]').addEventListener("click", () => {
       state.studioFile = null;
       state.studioCloudSource = {
@@ -1175,12 +1202,13 @@ function renderStudioSourceUI() {
   const upBtn = $("stUploadCloudBtn");
   const expBtn = $("stExportLocalBtn");
 
+  const hasCov = Boolean(state.customCoverEnabled && state.customCover);
   if (state.studioFile) {
     dz.classList.remove("cloud-bound");
     if (clearBtn) clearBtn.classList.add("hidden");
     if (icon) icon.textContent = "♪";
     if (upBtn) upBtn.textContent = "无损内嵌并直传网易云盘";
-    if (expBtn) expBtn.textContent = "仅导出带内嵌歌词的音频文件";
+    if (expBtn) expBtn.textContent = hasCov ? "仅导出带歌词与封面的音频文件" : "仅导出带内嵌歌词的音频文件";
   } else if (state.studioCloudSource) {
     const src = state.studioCloudSource;
     dz.classList.add("cloud-bound");
@@ -1189,7 +1217,7 @@ function renderStudioSourceUI() {
     $("studioFileLabel").textContent = `已直连云盘原音源：${src.fileName}`;
     $("studioFileMeta").textContent = `无需再上传本地音频 · 直传时自动从你的云盘拉取原音、内嵌歌词并替换旧副本（也可拖入本地高音质文件覆盖）`;
     if (upBtn) upBtn.textContent = "自动拉取云盘音源 · 内嵌并替换旧副本";
-    if (expBtn) expBtn.textContent = "拉取云盘音源并导出内嵌文件";
+    if (expBtn) expBtn.textContent = hasCov ? "拉取云盘音源并导出（含歌词+封面）" : "拉取云盘音源并导出内嵌文件";
   } else {
     dz.classList.remove("cloud-bound");
     if (clearBtn) clearBtn.classList.add("hidden");
@@ -1197,7 +1225,7 @@ function renderStudioSourceUI() {
     $("studioFileLabel").textContent = "拖拽 MP3 / FLAC / AAC / M4A 到此处";
     $("studioFileMeta").textContent = "MP3/FLAC 无损直嵌 · AAC/M4A/WAV 自动转码 · 零改动原文件";
     if (upBtn) upBtn.textContent = "无损内嵌并直传网易云盘";
-    if (expBtn) expBtn.textContent = "仅导出带内嵌歌词的音频文件";
+    if (expBtn) expBtn.textContent = hasCov ? "仅导出带歌词与封面的音频文件" : "仅导出带内嵌歌词的音频文件";
   }
 }
 
@@ -1479,6 +1507,16 @@ function getEffectiveCloudSourceId() {
   return rv && /^\d+$/.test(rv) ? parseInt(rv, 10) : null;
 }
 
+function getActiveCoverPayload() {
+  if (!state.customCoverEnabled || !state.customCover || !state.customCover.dataUrl) {
+    return { coverBase64: "", coverMime: "" };
+  }
+  return {
+    coverBase64: state.customCover.dataUrl,
+    coverMime: state.customCover.mime || "image/jpeg",
+  };
+}
+
 $("stExportLocalBtn").addEventListener("click", async () => {
   const cloudSid = getEffectiveCloudSourceId();
   if (!state.studioFile && !cloudSid) {
@@ -1494,6 +1532,7 @@ $("stExportLocalBtn").addEventListener("click", async () => {
     const fname = state.studioFile
       ? state.studioFile.name
       : ((state.studioCloudSource && state.studioCloudSource.fileName) || `${$("stTitle").value.trim() || "audio"}.mp3`);
+    const cov = getActiveCoverPayload();
     const meta = {
       filename: fname,
       cloudSongId: state.studioFile ? null : cloudSid,
@@ -1501,6 +1540,8 @@ $("stExportLocalBtn").addEventListener("click", async () => {
       artist: $("stArtist").value.trim(),
       album: $("stAlbum").value.trim(),
       lyrics: $("stLrcEditor").value,
+      coverBase64: cov.coverBase64,
+      coverMime: cov.coverMime,
     };
     const resp = await fetch("/api/studio/export", { method: "POST", body: buildFramedBinary(meta, buf) });
     if (!resp.ok) {
@@ -1509,13 +1550,17 @@ $("stExportLocalBtn").addEventListener("click", async () => {
     }
     const outExt = resp.headers.get("X-Output-Ext") || fname.split(".").pop().toLowerCase();
     const converted = resp.headers.get("X-Converted") === "1";
+    const hasCov = resp.headers.get("X-Has-Cover") === "1";
     const blob = await resp.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `${meta.title || fname.replace(/\.[^.]+$/, "")}.${outExt}`;
     a.click();
     URL.revokeObjectURL(a.href);
-    toast(converted ? `已自动转为 ${outExt.toUpperCase()} 并导出内嵌歌词文件` : "已导出带无损内嵌歌词的音频文件");
+    toast(
+      (converted ? `已自动转为 ${outExt.toUpperCase()} 并导出` : "已导出") +
+      (hasCov ? "带无损内嵌歌词与自定义封面的音频文件" : "带无损内嵌歌词的音频文件")
+    );
   } catch (e) {
     toast("导出失败：" + e.message, true);
   }
@@ -1535,6 +1580,7 @@ $("stUploadCloudBtn").addEventListener("click", async () => {
     const fname = state.studioFile
       ? state.studioFile.name
       : ((state.studioCloudSource && state.studioCloudSource.fileName) || `${$("stTitle").value.trim() || "audio"}.mp3`);
+    const cov = getActiveCoverPayload();
     const meta = {
       filename: fname,
       cloudSongId: state.studioFile ? null : cloudSid,
@@ -1545,6 +1591,8 @@ $("stUploadCloudBtn").addEventListener("click", async () => {
       replaceOldSid: replaceVal ? parseInt(replaceVal, 10) : null,
       syncPlaylists: $("stSyncPl").checked,
       deleteOld: $("stDelOld").checked,
+      coverBase64: cov.coverBase64,
+      coverMime: cov.coverMime,
     };
     const resp = await fetch("/api/studio/upload", { method: "POST", body: buildFramedBinary(meta, buf) });
     const data = await resp.json();
@@ -1556,6 +1604,1690 @@ $("stUploadCloudBtn").addEventListener("click", async () => {
     toast("提交失败：" + e.message, true);
   }
 });
+
+// ==================== Manual Lyric Timing / Tap-to-Sync Studio ====================
+const timerState = {
+  mode: "tap",            // "tap" | "raw" | "preview"
+  lines: [],              // [{ time: number|null, text: string }]
+  cursor: 0,              // active line index to tap next
+  sourceType: "none",     // "none" | "local" | "cloud"
+  localFile: null,
+  localObjUrl: null,
+  cloudSong: null,        // { songId, songName, artist, album, fileName }
+  title: "",
+  artist: "",
+  album: "",
+  seeking: false,
+  rafId: null,
+  lastActivePreviewIdx: -1,
+  lastPlayingRowIdx: -1,
+  undoStack: [],
+  waveVisible: true,
+  waveZoom: false,
+  wavePeaks: null,       // Float32Array(960) normalized amplitudes
+  waveDuration: 0,
+  waveHoverX: null,      // 0..1 normalized hover X on canvas
+  waveDragging: false,
+  waveDecodeSeq: 0,
+  waveDecodedForKey: "",
+};
+
+function fmtLrcTime(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(sec)) return "";
+  const s = Math.max(0, Number(sec));
+  const mm = Math.floor(s / 60);
+  const ss = Math.floor(s % 60);
+  const ms = Math.round((s - mm * 60 - ss) * 1000);
+  const carry = ms >= 1000 ? 1 : 0;
+  const fms = ms >= 1000 ? ms - 1000 : ms;
+  const fss = ss + carry;
+  const fmm = mm + (fss >= 60 ? 1 : 0);
+  return `${String(fmm).padStart(2, "0")}:${String(fss % 60).padStart(2, "0")}.${String(fms).padStart(3, "0")}`;
+}
+
+function fmtShortTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00.0";
+  const mm = Math.floor(sec / 60);
+  const ss = Math.floor(sec % 60);
+  const d = Math.floor((sec - Math.floor(sec)) * 10);
+  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}.${d}`;
+}
+
+function parseLrcTimeStr(str) {
+  const s = String(str || "").trim().replace(/^\[|\]$/g, "");
+  const m = s.match(/^(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$/);
+  if (!m) return null;
+  let val = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+  if (m[3]) {
+    if (m[3].length === 1) val += parseInt(m[3], 10) / 10;
+    else if (m[3].length === 2) val += parseInt(m[3], 10) / 100;
+    else val += parseInt(m[3], 10) / 1000;
+  }
+  return val;
+}
+
+function parseTextToTimerLines(rawText, keepTimes = true) {
+  const out = [];
+  const rawLines = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const tsGlobalRe = /\[(\d{1,2}:\d{2}(?:\.\d{1,3})?)\]/g;
+  const metaTagRe = /^\[(?:ti|ar|al|by|offset|re|ve):.*\]$/i;
+
+  for (const raw of rawLines) {
+    const ln = raw.trim();
+    if (!ln || metaTagRe.test(ln)) continue;
+    const matches = [...ln.matchAll(tsGlobalRe)];
+    const content = ln.replace(tsGlobalRe, "").trim();
+    if (!content) continue;
+    if (matches.length > 0 && keepTimes) {
+      for (const m of matches) {
+        out.push({ time: parseLrcTimeStr(m[1]), text: content });
+      }
+    } else {
+      out.push({ time: null, text: content });
+    }
+  }
+  if (keepTimes && out.some((x) => x.time !== null) && out.every((x) => x.time !== null)) {
+    out.sort((a, b) => a.time - b.time);
+  }
+  return out;
+}
+
+function buildTimerLrcText() {
+  return timerState.lines
+    .filter((x) => x.text.trim() !== "")
+    .map((x) => (x.time !== null ? `[${fmtLrcTime(x.time)}]${x.text.trim()}` : x.text.trim()))
+    .join("\n") + (timerState.lines.length ? "\n" : "");
+}
+
+function updateTimerSourceBadge(extra = "") {
+  const dot = $("tmSourceDot");
+  const badge = $("tmSourceBadge");
+  if (!badge) return;
+  if (timerState.sourceType === "local" && timerState.localFile) {
+    dot.classList.add("online");
+    badge.textContent = `♪ 本地音频：${timerState.localFile.name}${extra ? " · " + extra : ""}`;
+  } else if (timerState.sourceType === "cloud" && timerState.cloudSong) {
+    dot.classList.add("online");
+    const c = timerState.cloudSong;
+    badge.textContent = `☁ 云盘音频：${c.songName}${c.artist ? " - " + c.artist : ""}${extra ? " · " + extra : ""}`;
+  } else {
+    dot.classList.remove("online");
+    badge.textContent = "未载入音频 · 可在右侧上传本地音频或直连网易云音乐";
+  }
+}
+
+function updateTimerProgressHUD() {
+  const total = timerState.lines.length;
+  const timed = timerState.lines.filter((x) => x.time !== null).length;
+  const pct = total > 0 ? Math.round((timed * 100) / total) : 0;
+  if ($("tmProgressText")) $("tmProgressText").textContent = `已打轴 ${timed} / ${total} 行`;
+  if ($("tmProgressFill")) $("tmProgressFill").style.width = `${pct}%`;
+  drawTimerWaveform();
+}
+
+function setTimerMode(mode) {
+  timerState.mode = mode;
+  document.querySelectorAll("#tmModeTabs .filter-pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tmode === mode);
+  });
+  $("tmTapPanel").classList.toggle("hidden", mode !== "tap");
+  $("tmRawPanel").classList.toggle("hidden", mode !== "raw");
+  $("tmPreviewPanel").classList.toggle("hidden", mode !== "preview");
+  if (mode === "raw") {
+    $("tmRawTextarea").value = buildTimerLrcText();
+  } else if (mode === "preview") {
+    renderTimerPreview();
+  } else {
+    renderTimerLines();
+  }
+}
+
+function renderTimerLines(scrollToCursor = false) {
+  const box = $("tmLinesList");
+  if (!box) return;
+  updateTimerProgressHUD();
+  if (timerState.lines.length === 0) {
+    box.innerHTML = `<div class="empty-hint">暂无歌词行。你可以在右侧选择云盘歌曲载入歌词、点上方「从工坊同步」，或切到「纯文本编辑」粘贴歌词（一句一行）后开始按 Space + Enter 打轴。</div>`;
+    return;
+  }
+
+  timerState.cursor = Math.max(0, Math.min(timerState.cursor, timerState.lines.length - 1));
+  box.innerHTML = "";
+  const frag = document.createDocumentFragment();
+
+  timerState.lines.forEach((item, idx) => {
+    const row = document.createElement("div");
+    const isTimed = item.time !== null;
+    row.className = `tm-row${isTimed ? " is-timed" : ""}${idx === timerState.cursor ? " is-cursor" : ""}`;
+    row.dataset.idx = String(idx);
+    row.innerHTML = `
+      <span class="tm-idx">${idx + 1}</span>
+      <span class="tm-dot"></span>
+      <div class="tm-ts-group">
+        <button class="tm-nudge" data-nudge="-0.1" type="button" title="提前 0.1s">−</button>
+        <input type="text" class="tm-ts-input" value="${isTimed ? fmtLrcTime(item.time) : "--:--.---"}" aria-label="第 ${idx + 1} 行时间戳" />
+        <button class="tm-nudge" data-nudge="0.1" type="button" title="延后 0.1s">+</button>
+      </div>
+      <input type="text" class="tm-text-input" value="${escapeHtml(item.text)}" placeholder="输入歌词内容..." />
+      <div class="tm-row-acts">
+        <button class="tm-mini-act" data-act="tap" type="button" title="按当前播放时间打轴此行">⏱</button>
+        <button class="tm-mini-act" data-act="play" type="button" title="从此行前 1.5s 试听验收">▶</button>
+        <button class="tm-mini-act" data-act="clear" type="button" title="清空此行时间轴">↺</button>
+        <button class="tm-mini-act del" data-act="del" type="button" title="删除此行">×</button>
+      </div>
+    `;
+
+    // Clicking row (outside inputs/buttons) moves active cursor here
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button") || e.target.tagName === "INPUT") return;
+      timerState.cursor = idx;
+      highlightTimerCursorRow(false);
+    });
+
+    const tsInput = row.querySelector(".tm-ts-input");
+    tsInput.addEventListener("focus", () => {
+      timerState.cursor = idx;
+      highlightTimerCursorRow(false);
+      if (timerState.lines[idx].time === null) tsInput.value = "";
+      else tsInput.select();
+    });
+    tsInput.addEventListener("change", () => {
+      const parsed = parseLrcTimeStr(tsInput.value);
+      timerState.lines[idx].time = parsed;
+      tsInput.value = parsed !== null ? fmtLrcTime(parsed) : "--:--.---";
+      row.classList.toggle("is-timed", parsed !== null);
+      updateTimerProgressHUD();
+    });
+    tsInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault();
+        tsInput.blur();
+      }
+    });
+
+    const textInput = row.querySelector(".tm-text-input");
+    textInput.addEventListener("focus", () => {
+      timerState.cursor = idx;
+      highlightTimerCursorRow(false);
+    });
+    textInput.addEventListener("input", () => {
+      timerState.lines[idx].text = textInput.value;
+    });
+    textInput.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        textInput.blur();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        textInput.blur();
+      }
+    });
+
+    row.querySelectorAll(".tm-nudge").forEach((nb) => {
+      nb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        nb.blur();
+        const delta = parseFloat(nb.dataset.nudge);
+        const cur = timerState.lines[idx].time;
+        if (cur === null) {
+          toast("该行尚未打轴，先按 Enter 或点 ⏱ 打轴", true);
+          return;
+        }
+        const nextVal = Math.max(0, cur + delta);
+        timerState.lines[idx].time = nextVal;
+        tsInput.value = fmtLrcTime(nextVal);
+      });
+    });
+
+    row.querySelector('[data-act="tap"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.currentTarget.blur();
+      timerState.cursor = idx;
+      tapCurrentTimerLine();
+    });
+
+    row.querySelector('[data-act="play"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.currentTarget.blur();
+      const audio = $("tmAudio");
+      if (!audio.src) { toast("请先加载本地音频或选择网易云盘歌曲", true); return; }
+      const t = timerState.lines[idx].time;
+      if (t !== null) {
+        audio.currentTime = Math.max(0, t - 1.5);
+      }
+      audio.play().catch((err) => toast("播放失败：" + err.message, true));
+    });
+
+    row.querySelector('[data-act="clear"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.currentTarget.blur();
+      timerState.lines[idx].time = null;
+      tsInput.value = "--:--.---";
+      row.classList.remove("is-timed");
+      timerState.cursor = idx;
+      highlightTimerCursorRow(false);
+      updateTimerProgressHUD();
+    });
+
+    row.querySelector('[data-act="del"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.currentTarget.blur();
+      timerState.lines.splice(idx, 1);
+      if (timerState.cursor >= timerState.lines.length) {
+        timerState.cursor = Math.max(0, timerState.lines.length - 1);
+      }
+      renderTimerLines(false);
+    });
+
+    frag.appendChild(row);
+  });
+
+  box.appendChild(frag);
+  if (scrollToCursor) {
+    highlightTimerCursorRow(true);
+  }
+}
+
+function highlightTimerCursorRow(shouldScroll = true) {
+  const rows = $("tmLinesList").querySelectorAll(".tm-row");
+  rows.forEach((r) => {
+    const isCur = parseInt(r.dataset.idx, 10) === timerState.cursor;
+    r.classList.toggle("is-cursor", isCur);
+    if (isCur && shouldScroll) {
+      r.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  });
+}
+
+function renderTimerPreview() {
+  const box = $("tmPreviewList");
+  if (!box) return;
+  const timed = timerState.lines
+    .map((x, origIdx) => ({ ...x, origIdx }))
+    .filter((x) => x.time !== null && x.text.trim() !== "")
+    .sort((a, b) => a.time - b.time);
+
+  if (timed.length === 0) {
+    box.innerHTML = `<div class="empty-hint">暂无已打轴歌词，切回「打轴模式」按 Space 播放 + Enter 打轴后即可在此实时试听滚动效果</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  timerState.lastActivePreviewIdx = -1;
+  timed.forEach((item, i) => {
+    const div = document.createElement("div");
+    div.className = "tm-pv-line";
+    div.dataset.time = String(item.time);
+    div.dataset.pidx = String(i);
+    div.textContent = item.text;
+    div.title = `[${fmtLrcTime(item.time)}] 点击跳播至此句`;
+    div.addEventListener("click", () => {
+      const audio = $("tmAudio");
+      if (!audio.src) return;
+      audio.currentTime = item.time;
+      audio.play().catch(() => {});
+    });
+    box.appendChild(div);
+  });
+  syncTimerPreviewHighlight($("tmAudio").currentTime || 0);
+}
+
+function syncTimerPreviewHighlight(curSec) {
+  if (timerState.mode === "preview") {
+    const nodes = $("tmPreviewList").querySelectorAll(".tm-pv-line");
+    if (!nodes.length) return;
+    let activeIdx = -1;
+    for (let i = 0; i < nodes.length; i++) {
+      if (parseFloat(nodes[i].dataset.time) <= curSec + 0.04) activeIdx = i;
+      else break;
+    }
+    if (activeIdx !== timerState.lastActivePreviewIdx) {
+      timerState.lastActivePreviewIdx = activeIdx;
+      nodes.forEach((n, i) => {
+        const on = i === activeIdx;
+        n.classList.toggle("active", on);
+        if (on) n.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
+  } else if (timerState.mode === "tap") {
+    let playIdx = -1;
+    let bestT = -1;
+    for (let i = 0; i < timerState.lines.length; i++) {
+      const t = timerState.lines[i].time;
+      if (t !== null && t <= curSec + 0.04 && t >= bestT) {
+        bestT = t;
+        playIdx = i;
+      }
+    }
+    if (playIdx !== timerState.lastPlayingRowIdx) {
+      timerState.lastPlayingRowIdx = playIdx;
+      $("tmLinesList").querySelectorAll(".tm-row").forEach((r) => {
+        r.classList.toggle("is-playing", parseInt(r.dataset.idx, 10) === playIdx);
+      });
+    }
+  }
+}
+
+function tapCurrentTimerLine() {
+  if (timerState.lines.length === 0) {
+    toast("请先导入或粘贴歌词后再开始打轴", true);
+    return;
+  }
+  const audio = $("tmAudio");
+  if (!audio.src) {
+    toast("请先在右侧上传本地音频或选择一首网易云盘歌曲", true);
+    return;
+  }
+  const idx = Math.max(0, Math.min(timerState.cursor, timerState.lines.length - 1));
+  const offset = parseFloat($("tmOffsetSel").value) || 0;
+  const stamp = Math.max(0, (audio.currentTime || 0) + offset);
+
+  timerState.undoStack.push({
+    idx,
+    prevTime: timerState.lines[idx].time,
+    prevCursor: timerState.cursor,
+  });
+  if (timerState.undoStack.length > 100) timerState.undoStack.shift();
+
+  timerState.lines[idx].time = stamp;
+
+  // Fast DOM update without rebuilding full list
+  const rowEl = $("tmLinesList").querySelector(`.tm-row[data-idx="${idx}"]`);
+  if (rowEl) {
+    rowEl.classList.add("is-timed");
+    const inp = rowEl.querySelector(".tm-ts-input");
+    if (inp) inp.value = fmtLrcTime(stamp);
+  }
+
+  if (idx < timerState.lines.length - 1) {
+    timerState.cursor = idx + 1;
+    highlightTimerCursorRow(true);
+  } else {
+    highlightTimerCursorRow(true);
+    toast(`全部 ${timerState.lines.length} 行打轴完成！可切到「滚动预览」试听，或一键嵌入上传/导出`);
+  }
+  updateTimerProgressHUD();
+}
+
+function undoLastTimerTap() {
+  if (timerState.lines.length === 0) return;
+  const audio = $("tmAudio");
+  let targetIdx;
+  let restoredTime = null;
+
+  if (timerState.undoStack.length > 0) {
+    const rec = timerState.undoStack.pop();
+    targetIdx = rec.idx;
+    restoredTime = rec.prevTime;
+  } else {
+    targetIdx = Math.max(0, timerState.cursor - 1);
+  }
+
+  timerState.lines[targetIdx].time = restoredTime;
+  timerState.cursor = targetIdx;
+
+  const rowEl = $("tmLinesList").querySelector(`.tm-row[data-idx="${targetIdx}"]`);
+  if (rowEl) {
+    rowEl.classList.toggle("is-timed", restoredTime !== null);
+    const inp = rowEl.querySelector(".tm-ts-input");
+    if (inp) inp.value = restoredTime !== null ? fmtLrcTime(restoredTime) : "--:--.---";
+  }
+  highlightTimerCursorRow(true);
+  updateTimerProgressHUD();
+
+  if (audio.src && Number.isFinite(audio.currentTime)) {
+    audio.currentTime = Math.max(0, audio.currentTime - 2.0);
+  }
+  toast(`已撤回第 ${targetIdx + 1} 行，音频已自动回退 2 秒方便重打`);
+}
+
+function moveTimerCursor(delta) {
+  if (timerState.lines.length === 0) return;
+  timerState.cursor = Math.max(0, Math.min(timerState.lines.length - 1, timerState.cursor + delta));
+  highlightTimerCursorRow(true);
+}
+
+function seekTimerBy(deltaSec) {
+  const audio = $("tmAudio");
+  if (!audio.src || !Number.isFinite(audio.duration)) return;
+  audio.currentTime = Math.max(0, Math.min(audio.duration, (audio.currentTime || 0) + deltaSec));
+  updateTimerClockUI();
+}
+
+function toggleTimerPlay() {
+  const audio = $("tmAudio");
+  if (!audio.src) {
+    toast("请先在右侧上传本地音频或选择一首网易云盘歌曲", true);
+    return;
+  }
+  if (audio.paused) {
+    audio.play().catch((e) => toast("无法播放音频：" + e.message, true));
+  } else {
+    audio.pause();
+  }
+}
+
+function pauseTimerAudio() {
+  const audio = $("tmAudio");
+  if (audio && !audio.paused) audio.pause();
+}
+
+function updateTimerClockUI() {
+  const audio = $("tmAudio");
+  const cur = audio.currentTime || 0;
+  const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+  $("tmLiveClock").textContent = fmtLrcTime(cur);
+  $("tmCurTime").textContent = fmtShortTime(cur);
+  $("tmDurTime").textContent = fmtShortTime(dur);
+  if (!timerState.seeking && dur > 0) {
+    $("tmSeekBar").value = String(Math.round((cur / dur) * 1000));
+  }
+  syncTimerPreviewHighlight(cur);
+  drawTimerWaveform();
+}
+
+// ==================== Collapsible HiDPI Audio Waveform Reference ====================
+function getTimerWaveSourceKey() {
+  if (timerState.sourceType === "local" && timerState.localFile) {
+    return `local:${timerState.localFile.name}:${timerState.localFile.size}`;
+  }
+  if (timerState.sourceType === "cloud" && timerState.cloudSong) {
+    return `cloud:${timerState.cloudSong.songId}`;
+  }
+  return "";
+}
+
+function getWaveTimeRange(dur) {
+  const audio = $("tmAudio");
+  const cur = (audio && audio.currentTime) || 0;
+  if (!timerState.waveZoom || dur <= 24) {
+    return { start: 0, end: Math.max(0.01, dur) };
+  }
+  const half = 12;
+  let start = cur - half;
+  let end = cur + half;
+  if (start < 0) { end = Math.min(dur, end - start); start = 0; }
+  if (end > dur) { start = Math.max(0, start - (end - dur)); end = dur; }
+  return { start, end: Math.max(start + 0.01, end) };
+}
+
+function applyWaveVisibility(visible, savePref = true) {
+  timerState.waveVisible = Boolean(visible);
+  const wrap = $("tmWaveWrap");
+  const btn = $("tmWaveToggleBtn");
+  if (wrap) wrap.classList.toggle("hidden", !timerState.waveVisible);
+  if (btn) {
+    btn.textContent = timerState.waveVisible ? "波形：开" : "波形：关";
+    btn.classList.toggle("emerald-btn", timerState.waveVisible);
+  }
+  if (savePref) {
+    try { localStorage.setItem("lyricos_wave_open", timerState.waveVisible ? "1" : "0"); } catch (_) {}
+  }
+  if (timerState.waveVisible) {
+    const key = getTimerWaveSourceKey();
+    if (key && timerState.waveDecodedForKey !== key) {
+      decodeTimerWaveform();
+    } else {
+      requestAnimationFrame(() => drawTimerWaveform());
+    }
+  }
+}
+
+async function decodeTimerWaveform() {
+  const key = getTimerWaveSourceKey();
+  if (!key || !timerState.waveVisible) return;
+
+  const seq = ++timerState.waveDecodeSeq;
+  timerState.wavePeaks = null;
+  timerState.waveDuration = 0;
+  if ($("tmWaveStatus")) $("tmWaveStatus").textContent = "正在解析音频波形峰谷...";
+  drawTimerWaveform();
+
+  try {
+    let arrBuf = null;
+    if (timerState.sourceType === "local" && timerState.localFile) {
+      arrBuf = await timerState.localFile.arrayBuffer();
+    } else if (timerState.sourceType === "cloud" && timerState.cloudSong) {
+      const resp = await fetch(`/api/audio/stream?id=${encodeURIComponent(timerState.cloudSong.songId)}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      arrBuf = await resp.arrayBuffer();
+    }
+    if (!arrBuf || seq !== timerState.waveDecodeSeq) return;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) throw new Error("浏览器不支持 Web Audio API");
+    const ctx = new AudioCtx();
+    let audioBuf;
+    try {
+      audioBuf = await ctx.decodeAudioData(arrBuf);
+    } finally {
+      ctx.close().catch(() => {});
+    }
+    if (seq !== timerState.waveDecodeSeq) return;
+
+    const numCh = audioBuf.numberOfChannels;
+    const ch0 = audioBuf.getChannelData(0);
+    const ch1 = numCh > 1 ? audioBuf.getChannelData(1) : null;
+    const totalSamples = ch0.length;
+    const buckets = 960;
+    const peaks = new Float32Array(buckets);
+    const block = Math.max(1, Math.floor(totalSamples / buckets));
+    const stride = Math.max(1, Math.floor(block / 64)); // fast sub-sampling inside each bucket
+    let maxAmp = 0.001;
+
+    for (let b = 0; b < buckets; b++) {
+      const s0 = b * block;
+      const s1 = Math.min(totalSamples, s0 + block);
+      let pk = 0;
+      let sumSq = 0;
+      let cnt = 0;
+      for (let i = s0; i < s1; i += stride) {
+        const v = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+        const av = Math.abs(v);
+        if (av > pk) pk = av;
+        sumSq += v * v;
+        cnt++;
+      }
+      const rms = cnt > 0 ? Math.sqrt(sumSq / cnt) : 0;
+      const amp = pk * 0.62 + rms * 0.38;
+      peaks[b] = amp;
+      if (amp > maxAmp) maxAmp = amp;
+    }
+
+    for (let b = 0; b < buckets; b++) {
+      peaks[b] = Math.max(0.05, Math.min(1, Math.pow(peaks[b] / maxAmp, 0.85)));
+    }
+
+    timerState.wavePeaks = peaks;
+    timerState.waveDuration = audioBuf.duration;
+    timerState.waveDecodedForKey = key;
+    if ($("tmWaveStatus")) {
+      $("tmWaveStatus").textContent = `音频波形已就绪（${fmtShortTime(audioBuf.duration)}）· 点击或拖动波形精准跳播`;
+    }
+    drawTimerWaveform();
+  } catch (e) {
+    if (seq !== timerState.waveDecodeSeq) return;
+    if ($("tmWaveStatus")) $("tmWaveStatus").textContent = `当前音频暂无法解码波形（不影响正常播放与打轴）`;
+    drawTimerWaveform();
+  }
+}
+
+function drawTimerWaveform() {
+  if (!timerState.waveVisible || state.activeTab !== "timer") return;
+  const box = $("tmWaveBox");
+  const canvas = $("tmWaveCanvas");
+  if (!box || !canvas) return;
+
+  const w = box.clientWidth;
+  const h = box.clientHeight;
+  if (w <= 0 || h <= 0) return;
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const midY = h / 2;
+  // Center quiet baseline
+  ctx.strokeStyle = "rgba(125, 255, 189, 0.12)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, midY);
+  ctx.lineTo(w, midY);
+  ctx.stroke();
+
+  const audio = $("tmAudio");
+  const dur = (Number.isFinite(audio.duration) && audio.duration > 0) ? audio.duration : timerState.waveDuration;
+  const cur = (audio && audio.currentTime) || 0;
+  const peaks = timerState.wavePeaks;
+
+  if (!peaks || dur <= 0) {
+    // Subtle idle placeholder bars
+    const step = 6;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+    for (let x = 8; x < w - 8; x += step) {
+      const bh = 5 + Math.abs(Math.sin(x * 0.045)) * 10;
+      ctx.fillRect(x, midY - bh / 2, 2, bh);
+    }
+    return;
+  }
+
+  const { start, end } = getWaveTimeRange(dur);
+  const span = Math.max(0.01, end - start);
+  const playX = Math.max(0, Math.min(w, ((cur - start) / span) * w));
+
+  // Build luminous emerald gradient for played bars
+  const playedGrad = ctx.createLinearGradient(0, 4, 0, h - 4);
+  playedGrad.addColorStop(0, "#a8ffd4");
+  playedGrad.addColorStop(0.5, "#3fe391");
+  playedGrad.addColorStop(1, "#1e9e5c");
+
+  const barPitch = 3;
+  const barW = 2;
+  const numBars = Math.floor(w / barPitch);
+  const nPeaks = peaks.length;
+
+  for (let i = 0; i < numBars; i++) {
+    const x = i * barPitch + 1;
+    const t = start + (x / w) * span;
+    const frac = Math.max(0, Math.min(0.9999, t / dur));
+    const pIdx = Math.floor(frac * nPeaks);
+    const amp = peaks[pIdx];
+    const bh = Math.max(3, amp * (h - 12));
+    ctx.fillStyle = x <= playX ? playedGrad : "rgba(218, 245, 231, 0.20)";
+    ctx.fillRect(x, midY - bh / 2, barW, bh);
+  }
+
+  // Draw timed LRC markers onto waveform
+  for (let idx = 0; idx < timerState.lines.length; idx++) {
+    const lt = timerState.lines[idx].time;
+    if (lt === null || lt < start || lt > end) continue;
+    const mx = ((lt - start) / span) * w;
+    const isCurRow = idx === timerState.cursor;
+    ctx.fillStyle = isCurRow ? "#ffffff" : "rgba(116, 255, 226, 0.62)";
+    ctx.fillRect(mx - (isCurRow ? 1 : 0.6), isCurRow ? 2 : 5, isCurRow ? 2 : 1.2, h - (isCurRow ? 4 : 10));
+    if (isCurRow) {
+      ctx.beginPath();
+      ctx.arc(mx, 5, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Draw hover hairline
+  if (timerState.waveHoverX !== null) {
+    const hx = timerState.waveHoverX * w;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.35)";
+    ctx.fillRect(hx, 0, 1, h);
+  }
+
+  // Draw crisp glowing playhead
+  ctx.save();
+  ctx.shadowColor = "rgba(115, 255, 190, 0.9)";
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = "#effff6";
+  ctx.fillRect(playX - 1, 0, 2, h);
+  ctx.restore();
+}
+
+function tickTimerClock() {
+  const audio = $("tmAudio");
+  updateTimerClockUI();
+  if (!audio.paused && !audio.ended) {
+    timerState.rafId = requestAnimationFrame(tickTimerClock);
+  } else {
+    timerState.rafId = null;
+  }
+}
+
+function startTimerClockLoop() {
+  if (!timerState.rafId) {
+    timerState.rafId = requestAnimationFrame(tickTimerClock);
+  }
+}
+
+async function loadTimerLocalFile(file) {
+  const ext = file.name.split(".").pop().toLowerCase();
+  if (!SUPPORTED_AUDIO_EXTS.includes(ext)) {
+    toast(`不支持 .${ext} 格式`, true);
+    return;
+  }
+  if (timerState.localObjUrl) {
+    URL.revokeObjectURL(timerState.localObjUrl);
+  }
+  timerState.localObjUrl = URL.createObjectURL(file);
+  timerState.sourceType = "local";
+  timerState.localFile = file;
+  timerState.cloudSong = null;
+  timerState.title = file.name.replace(/\.[^.]+$/, "");
+  timerState.artist = "";
+  timerState.album = "";
+
+  const audio = $("tmAudio");
+  audio.src = timerState.localObjUrl;
+  audio.playbackRate = parseFloat($("tmSpeedSel").value) || 1;
+  audio.load();
+  updateTimerSourceBadge("加载中...");
+  renderTimerCloudList();
+  timerState.waveDecodedForKey = "";
+  if (timerState.waveVisible) decodeTimerWaveform();
+
+  // Inspect existing embedded metadata/lyrics in background
+  try {
+    const buf = await file.arrayBuffer();
+    const resp = await fetch("/api/studio/inspect", { method: "POST", body: buildFramedBinary({ filename: file.name }, buf) });
+    const info = await resp.json();
+    if (!info.error) {
+      if (info.title) timerState.title = info.title;
+      if (info.artist) timerState.artist = info.artist;
+      if (info.album) timerState.album = info.album;
+      if (info.lyrics && timerState.lines.length === 0) {
+        timerState.lines = parseTextToTimerLines(info.lyrics, true);
+        timerState.cursor = 0;
+        renderTimerLines(false);
+        toast(`已自动载入本地音频内置的 ${timerState.lines.length} 行歌词，可微调或点「清空重打」`);
+      }
+    }
+  } catch (_) {}
+}
+
+async function loadTimerCloudSong(songObj, autoFetchLyric = false) {
+  if (!state.user.logged_in) {
+    openQrModal();
+    toast("请先扫码登录网易云音乐以调取云盘音频");
+    return;
+  }
+  if (timerState.localObjUrl) {
+    URL.revokeObjectURL(timerState.localObjUrl);
+    timerState.localObjUrl = null;
+  }
+  timerState.sourceType = "cloud";
+  timerState.localFile = null;
+  timerState.cloudSong = songObj;
+  timerState.title = songObj.songName || "";
+  timerState.artist = songObj.artist || "";
+  timerState.album = songObj.album || "";
+
+  const audio = $("tmAudio");
+  audio.pause();
+  audio.src = `/api/audio/stream?id=${encodeURIComponent(songObj.songId)}&_t=${Date.now()}`;
+  audio.playbackRate = parseFloat($("tmSpeedSel").value) || 1;
+  audio.load();
+  updateTimerSourceBadge("正在从网易云拉取音频流...");
+  renderTimerCloudList();
+  timerState.waveDecodedForKey = "";
+  if (timerState.waveVisible) decodeTimerWaveform();
+  toast(`正在调取网易云音频「${songObj.songName}」...`);
+
+  if (autoFetchLyric) {
+    await fetchCurrentCloudSongLyrics();
+  }
+}
+
+async function fetchCurrentCloudSongLyrics() {
+  if (!timerState.cloudSong || !timerState.cloudSong.songId) {
+    toast("请先在下方列表选择一首网易云盘歌曲", true);
+    return;
+  }
+  try {
+    const res = await apiGet(`/api/lyric/get?id=${timerState.cloudSong.songId}`);
+    const txt = (res.bilingualLyric || res.lyric || "").trim();
+    if (!txt) {
+      setTimerMode("raw");
+      toast("该歌曲目前没有现成歌词，请在左侧粘贴歌词文本（一句一行）后点击应用，再开始手动打轴");
+      return;
+    }
+    timerState.lines = parseTextToTimerLines(txt, true);
+    timerState.cursor = 0;
+    timerState.undoStack = [];
+    setTimerMode("tap");
+    renderTimerLines(true);
+    toast(`已拉取「${timerState.cloudSong.songName}」的 ${timerState.lines.length} 行歌词，可直接修改或点「清空重打」`);
+  } catch (e) {
+    toast("拉取歌词失败：" + e.message, true);
+  }
+}
+
+function renderTimerCloudList() {
+  const box = $("tmCloudList");
+  if (!box) return;
+  const q = ($("tmCloudSearch") ? $("tmCloudSearch").value : "").trim();
+  const ql = q.toLowerCase();
+  const songs = (state.scan && state.scan.songs) ? state.scan.songs : [];
+
+  box.innerHTML = "";
+
+  // Allow direct NetEase songId input even if not in cloud scan
+  if (/^\d{5,12}$/.test(q)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tm-cloud-item";
+    btn.innerHTML = `<span class="tm-cloud-item-name">直接加载网易云歌曲 ID：${escapeHtml(q)}</span><span class="tm-cloud-item-tag">直连</span>`;
+    btn.addEventListener("click", () => {
+      loadTimerCloudSong({ songId: parseInt(q, 10), songName: `网易云歌曲 #${q}`, artist: "", album: "", fileName: `${q}.mp3` }, true);
+    });
+    box.appendChild(btn);
+  }
+
+  if (songs.length === 0) {
+    if (!/^\d{5,12}$/.test(q)) {
+      box.innerHTML = `<div class="empty-hint sm">登录并体检云盘后，可在此直接点选云盘歌曲加载音频（或输入网易云 songId）</div>`;
+    }
+    return;
+  }
+
+  const matched = songs.filter((s) => {
+    if (!ql) return true;
+    return (
+      (s.songName || "").toLowerCase().includes(ql) ||
+      (s.artist || "").toLowerCase().includes(ql) ||
+      (s.fileName || "").toLowerCase().includes(ql) ||
+      String(s.songId).includes(ql)
+    );
+  }).slice(0, 40);
+
+  if (matched.length === 0 && !/^\d{5,12}$/.test(q)) {
+    box.innerHTML = `<div class="empty-hint sm">未匹配到云盘歌曲，可换个关键词或直接输入纯数字网易云 songId</div>`;
+    return;
+  }
+
+  const curSid = timerState.cloudSong ? timerState.cloudSong.songId : null;
+  matched.forEach((s) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `tm-cloud-item${curSid === s.songId ? " active" : ""}`;
+    btn.innerHTML = `
+      <span class="tm-cloud-item-name">${escapeHtml(s.songName)} <span class="muted">· ${escapeHtml(s.artist)}</span></span>
+      <span class="tm-cloud-item-tag">${s.status === "missing" ? "缺词" : "云盘"}</span>
+    `;
+    btn.addEventListener("click", () => {
+      loadTimerCloudSong({
+        songId: s.songId,
+        songName: s.songName,
+        artist: s.artist === "未知歌手" ? "" : s.artist,
+        album: s.album === "未知专辑" ? "" : s.album,
+        fileName: s.fileName || `${s.songName}.mp3`,
+      }, timerState.lines.length === 0);
+    });
+    box.appendChild(btn);
+  });
+}
+
+function syncStudioToTimer(silent = false) {
+  const lrc = $("stLrcEditor").value || "";
+  if (lrc.trim()) {
+    timerState.lines = parseTextToTimerLines(lrc, true);
+    timerState.cursor = 0;
+    timerState.undoStack = [];
+    renderTimerLines(false);
+  }
+  timerState.title = $("stTitle").value.trim() || timerState.title;
+  timerState.artist = $("stArtist").value.trim() || timerState.artist;
+  timerState.album = $("stAlbum").value.trim() || timerState.album;
+
+  if (state.studioFile) {
+    if (timerState.localFile !== state.studioFile) {
+      loadTimerLocalFile(state.studioFile);
+    }
+  } else {
+    const csid = getEffectiveCloudSourceId();
+    if (csid && (!timerState.cloudSong || timerState.cloudSong.songId !== csid)) {
+      const src = state.studioCloudSource || {
+        songId: csid,
+        songName: timerState.title || `云盘歌曲 #${csid}`,
+        artist: timerState.artist,
+        album: timerState.album,
+        fileName: `${timerState.title || csid}.mp3`,
+      };
+      loadTimerCloudSong(src, false);
+    }
+  }
+  if (!silent) {
+    toast("已从「内嵌直传」工坊同步当前音频与歌词，按 Space 播放、Enter 开始打轴");
+  }
+}
+
+function downloadTextFile(content, filename, mime = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mime });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+(function bindTimerControls() {
+  const audio = $("tmAudio");
+  if (!audio) return;
+  audio.volume = 0.85;
+
+  audio.addEventListener("loadedmetadata", () => {
+    updateTimerClockUI();
+    updateTimerSourceBadge(`${fmtShortTime(audio.duration)} · 就绪`);
+  });
+  audio.addEventListener("play", () => {
+    $("tmPlayBtn").textContent = "❚❚";
+    startTimerClockLoop();
+  });
+  audio.addEventListener("pause", () => {
+    $("tmPlayBtn").textContent = "▶";
+    updateTimerClockUI();
+  });
+  audio.addEventListener("ended", () => {
+    $("tmPlayBtn").textContent = "▶";
+    updateTimerClockUI();
+  });
+  audio.addEventListener("error", () => {
+    if (audio.src) {
+      updateTimerSourceBadge("音频加载失败");
+      toast("音频加载失败：若是版权受限曲目，请点击「上传本地音频」加载本地文件", true);
+    }
+  });
+
+  $("tmPlayBtn").addEventListener("click", (e) => { e.currentTarget.blur(); toggleTimerPlay(); });
+  $("tmTapBtn").addEventListener("click", (e) => { e.currentTarget.blur(); tapCurrentTimerLine(); });
+  $("tmUndoBtn").addEventListener("click", (e) => { e.currentTarget.blur(); undoLastTimerTap(); });
+
+  document.querySelectorAll(".tm-seek-nudge [data-seek]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      seekTimerBy(parseFloat(btn.dataset.seek));
+    });
+  });
+
+  const seekBar = $("tmSeekBar");
+  seekBar.addEventListener("input", () => {
+    timerState.seeking = true;
+    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const t = (parseInt(seekBar.value, 10) / 1000) * dur;
+    $("tmLiveClock").textContent = fmtLrcTime(t);
+    $("tmCurTime").textContent = fmtShortTime(t);
+  });
+  seekBar.addEventListener("change", () => {
+    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    if (dur > 0) audio.currentTime = (parseInt(seekBar.value, 10) / 1000) * dur;
+    timerState.seeking = false;
+    updateTimerClockUI();
+    seekBar.blur();
+  });
+
+  $("tmSpeedSel").addEventListener("change", (e) => {
+    audio.playbackRate = parseFloat(e.target.value) || 1;
+    e.target.blur();
+  });
+  $("tmVolBar").addEventListener("input", (e) => {
+    audio.volume = parseFloat(e.target.value);
+  });
+
+  // Mode Tabs (tap / raw / preview)
+  document.querySelectorAll("#tmModeTabs .filter-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      btn.blur();
+      setTimerMode(btn.dataset.tmode);
+    });
+  });
+
+  // Bulk raw text apply buttons
+  $("tmApplyKeepBtn").addEventListener("click", () => {
+    timerState.lines = parseTextToTimerLines($("tmRawTextarea").value, true);
+    timerState.cursor = 0;
+    timerState.undoStack = [];
+    setTimerMode("tap");
+    toast(`已应用 ${timerState.lines.length} 行歌词（保留原有时间戳）`);
+  });
+  $("tmApplyResetBtn").addEventListener("click", () => {
+    timerState.lines = parseTextToTimerLines($("tmRawTextarea").value, false);
+    timerState.cursor = 0;
+    timerState.undoStack = [];
+    if (audio.src) audio.currentTime = 0;
+    setTimerMode("tap");
+    toast(`已载入 ${timerState.lines.length} 行纯歌词并清空时间轴，按 Space 播放、Enter 开始打轴`);
+  });
+
+  // Bulk shift all timed lines in Manual Timing studio (-0.2s / +0.2s)
+  document.querySelectorAll("[data-tm-shift]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      const delta = parseFloat(btn.dataset.tmShift);
+      let cnt = 0;
+      timerState.lines.forEach((x) => {
+        if (x.time !== null) {
+          x.time = Math.max(0, x.time + delta);
+          cnt++;
+        }
+      });
+      if (cnt === 0) {
+        toast("当前还没有已打轴的歌词行", true);
+        return;
+      }
+      if (timerState.mode === "preview") renderTimerPreview();
+      else if (timerState.mode === "raw") $("tmRawTextarea").value = buildTimerLrcText();
+      else renderTimerLines(false);
+      toast(`已将 ${cnt} 行已打轴歌词整体平移 ${delta > 0 ? "+" : ""}${delta}s`);
+    });
+  });
+
+  // Clear all timestamps & restart from 00:00
+  $("tmResetAllBtn").addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    if (timerState.lines.length === 0) return;
+    timerState.lines.forEach((x) => { x.time = null; });
+    timerState.cursor = 0;
+    timerState.undoStack = [];
+    if (audio.src) {
+      audio.pause();
+      audio.currentTime = 0;
+      updateTimerClockUI();
+    }
+    setTimerMode("tap");
+    renderTimerLines(true);
+    toast("已清空全部时间轴并回到 00:00，按 Space 播放即可重新打轴");
+  });
+
+  $("tmAddLineBtn").addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    timerState.lines.push({ time: null, text: "" });
+    timerState.cursor = timerState.lines.length - 1;
+    renderTimerLines(true);
+    const lastInp = $("tmLinesList").querySelector(`.tm-row[data-idx="${timerState.cursor}"] .tm-text-input`);
+    if (lastInp) lastInp.focus();
+  });
+
+  $("tmSyncFromStudioBtn").addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    syncStudioToTimer(false);
+  });
+
+  if ($("stGoTimerBtn")) {
+    $("stGoTimerBtn").addEventListener("click", () => {
+      syncStudioToTimer(true);
+      switchTab("timer");
+      toast("已进入手动打轴工作台：Space 播放/暂停，Enter 逐行打轴");
+    });
+  }
+
+  // Local file upload in Timer tab
+  $("tmLocalFileBtn").addEventListener("click", () => $("tmLocalFileInput").click());
+  $("tmLocalFileInput").addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) loadTimerLocalFile(f);
+    e.target.value = "";
+  });
+
+  // Cloud picker search & fetch lyrics
+  $("tmCloudSearch").addEventListener("input", renderTimerCloudList);
+  $("tmCloudSearch").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") e.target.blur();
+    if (e.key === "Enter") {
+      const q = e.target.value.trim();
+      if (/^\d{5,12}$/.test(q)) {
+        e.target.blur();
+        loadTimerCloudSong({ songId: parseInt(q, 10), songName: `网易云歌曲 #${q}`, artist: "", album: "", fileName: `${q}.mp3` }, true);
+      }
+    }
+  });
+  $("tmLoadCloudLyricBtn").addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    fetchCurrentCloudSongLyrics();
+  });
+
+  // Copy / Save .lrc / Save .txt
+  $("tmCopyBtn").addEventListener("click", async (e) => {
+    e.currentTarget.blur();
+    const lrc = buildTimerLrcText();
+    if (!lrc.trim()) { toast("当前还没有歌词可复制", true); return; }
+    try {
+      await navigator.clipboard.writeText(lrc);
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = lrc;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    const timed = timerState.lines.filter((x) => x.time !== null).length;
+    toast(`已复制完整歌词（其中 ${timed}/${timerState.lines.length} 行带时间轴）`);
+  });
+
+  $("tmSaveLrcBtn").addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    const lrc = buildTimerLrcText();
+    if (!lrc.trim()) { toast("当前还没有歌词可导出", true); return; }
+    const base = (timerState.title || "lyrics").replace(/[\\/:*?"<>|]/g, "_").trim() || "lyrics";
+    downloadTextFile(lrc, `${base}.lrc`, "text/plain;charset=utf-8");
+    toast(`已保存歌词文件：${base}.lrc`);
+  });
+
+  $("tmSaveTxtBtn").addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    const lrc = buildTimerLrcText();
+    if (!lrc.trim()) { toast("当前还没有歌词可导出", true); return; }
+    const base = (timerState.title || "lyrics").replace(/[\\/:*?"<>|]/g, "_").trim() || "lyrics";
+    downloadTextFile(lrc, `${base}.txt`, "text/plain;charset=utf-8");
+    toast(`已保存文本文件：${base}.txt`);
+  });
+
+  // Sync timed lyrics & audio source back to Studio for immediate embed & cloud upload
+  $("tmSendUploadBtn").addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    const lrc = buildTimerLrcText();
+    if (!lrc.trim()) { toast("请先编辑并打轴歌词", true); return; }
+    pauseTimerAudio();
+
+    $("stLrcEditor").value = lrc;
+    state.studioOrigLrc = lrc;
+    state.studioTransLrc = "";
+    updateLrcStats();
+
+    if (timerState.title) $("stTitle").value = timerState.title;
+    if (timerState.artist) $("stArtist").value = timerState.artist;
+    if (timerState.album) $("stAlbum").value = timerState.album;
+
+    if (timerState.sourceType === "local" && timerState.localFile) {
+      state.studioFile = timerState.localFile;
+      renderStudioSourceUI();
+      $("studioFileLabel").textContent = timerState.localFile.name;
+    } else if (timerState.sourceType === "cloud" && timerState.cloudSong) {
+      state.studioFile = null;
+      state.studioCloudSource = timerState.cloudSong;
+      $("stReplaceSid").value = String(timerState.cloudSong.songId);
+      $("stSyncPl").checked = true;
+      $("stDelOld").checked = true;
+      if ($("stAdvBox")) $("stAdvBox").open = true;
+      renderStudioSourceUI();
+    }
+
+    switchTab("studio");
+    const timed = timerState.lines.filter((x) => x.time !== null).length;
+    toast(`已将 ${timed} 行打轴歌词与音源同步到「内嵌直传」，可核对标题/歌手/封面后嵌入上传！`);
+  });
+
+  // ==================== Optional Custom Cover Embed + 1:1 Square Cropper (Studio Left Column) ====================
+  const cropState = {
+    img: null,
+    fileName: "",
+    zoom: 1,
+    ox: 0,
+    oy: 0,
+    appliedZoom: 1,
+    appliedOx: 0,
+    appliedOy: 0,
+    dragging: false,
+    startX: 0,
+    startY: 0,
+    startOx: 0,
+    startOy: 0,
+    viewSize: 340,
+    boxSize: 272,
+  };
+
+  function updateStudioCoverUI() {
+    const box = $("stCoverBox");
+    const body = $("stCoverBody");
+    const chk = $("stCoverEnableChk");
+    const tag = $("stCoverStateTag");
+    const img = $("stCoverImg");
+    const ph = $("stCoverPh");
+    const st = $("stCoverStatus");
+    const clr = $("stClearCoverBtn");
+    const recrop = $("stRecropCoverBtn");
+    if (!box || !body || !tag) return;
+
+    const enabled = Boolean(state.customCoverEnabled);
+    if (chk) chk.checked = enabled;
+    box.classList.toggle("is-enabled", enabled);
+    body.classList.toggle("hidden", !enabled);
+
+    if (state.customCover) {
+      const c = state.customCover;
+      if (img) { img.src = c.dataUrl; img.classList.remove("hidden"); }
+      if (ph) ph.classList.add("hidden");
+      if (st) st.textContent = `${c.name} · ${c.width}×${c.height} · ${c.sizeKb} KB`;
+      if (clr) clr.classList.remove("hidden");
+      if (recrop) recrop.classList.toggle("hidden", !cropState.img);
+    } else {
+      if (img) { img.src = ""; img.classList.add("hidden"); }
+      if (ph) ph.classList.remove("hidden");
+      if (st) st.textContent = "未选择图片（点击或拖入 JPG / PNG / WebP）";
+      if (clr) clr.classList.add("hidden");
+      if (recrop) recrop.classList.add("hidden");
+    }
+
+    if (!enabled) {
+      tag.textContent = "已关闭";
+      tag.classList.remove("ready");
+    } else if (state.customCover) {
+      tag.textContent = `${state.customCover.width}×${state.customCover.height} (1:1)`;
+      tag.classList.add("ready");
+    } else {
+      tag.textContent = "待选图";
+      tag.classList.remove("ready");
+    }
+    renderStudioSourceUI();
+  }
+
+  function applyCoverToggle(enabled) {
+    state.customCoverEnabled = Boolean(enabled);
+    updateStudioCoverUI();
+  }
+
+  function clampCropOffsets() {
+    if (!cropState.img) return;
+    const iw = cropState.img.naturalWidth || cropState.img.width;
+    const ih = cropState.img.naturalHeight || cropState.img.height;
+    const baseScale = Math.max(cropState.boxSize / iw, cropState.boxSize / ih);
+    const effScale = baseScale * cropState.zoom;
+    const dw = iw * effScale;
+    const dh = ih * effScale;
+    const maxOx = Math.max(0, (dw - cropState.boxSize) / 2);
+    const maxOy = Math.max(0, (dh - cropState.boxSize) / 2);
+    cropState.ox = Math.max(-maxOx, Math.min(maxOx, cropState.ox));
+    cropState.oy = Math.max(-maxOy, Math.min(maxOy, cropState.oy));
+  }
+
+  function renderCoverCropCanvas() {
+    const canvas = $("coverCropCanvas");
+    if (!canvas || !cropState.img) return;
+    const V = cropState.viewSize;
+    const B = cropState.boxSize;
+    const bx = (V - B) / 2;
+    const by = (V - B) / 2;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(V * dpr) || canvas.height !== Math.round(V * dpr)) {
+      canvas.width = Math.round(V * dpr);
+      canvas.height = Math.round(V * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, V, V);
+    ctx.fillStyle = "#080e0b";
+    ctx.fillRect(0, 0, V, V);
+
+    clampCropOffsets();
+    const iw = cropState.img.naturalWidth || cropState.img.width;
+    const ih = cropState.img.naturalHeight || cropState.img.height;
+    const baseScale = Math.max(B / iw, B / ih);
+    const effScale = baseScale * cropState.zoom;
+    const dw = iw * effScale;
+    const dh = ih * effScale;
+    const ix = V / 2 - dw / 2 + cropState.ox;
+    const iy = V / 2 - dh / 2 + cropState.oy;
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(cropState.img, ix, iy, dw, dh);
+
+    // Dark translucent scrim outside 1:1 square
+    ctx.save();
+    ctx.fillStyle = "rgba(4, 9, 7, 0.68)";
+    ctx.beginPath();
+    ctx.rect(0, 0, V, V);
+    ctx.rect(bx, by, B, B);
+    ctx.fill("evenodd");
+    ctx.restore();
+
+    // Crisp 1:1 emerald crop border
+    ctx.strokeStyle = "rgba(110, 245, 178, 0.92)";
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(bx + 0.5, by + 0.5, B - 1, B - 1);
+
+    // Subtle rule-of-thirds grid lines
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const f of [1 / 3, 2 / 3]) {
+      ctx.moveTo(bx + B * f, by);
+      ctx.lineTo(bx + B * f, by + B);
+      ctx.moveTo(bx, by + B * f);
+      ctx.lineTo(bx + B, by + B * f);
+    }
+    ctx.stroke();
+
+    // Optional NetEase circular vinyl disc safe-zone reference guide
+    if ($("cropVinylGuide") && $("cropVinylGuide").checked) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(125, 255, 189, 0.65)";
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.arc(V / 2, V / 2, B / 2 - 2, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function openCoverCropModal(imgObj, fileName, resetTransform = true) {
+    cropState.img = imgObj;
+    cropState.fileName = fileName || cropState.fileName || "cover.jpg";
+    if (resetTransform) {
+      cropState.zoom = 1;
+      cropState.ox = 0;
+      cropState.oy = 0;
+    } else {
+      cropState.zoom = cropState.appliedZoom || 1;
+      cropState.ox = cropState.appliedOx || 0;
+      cropState.oy = cropState.appliedOy || 0;
+    }
+    if ($("cropZoomRange")) $("cropZoomRange").value = String(cropState.zoom);
+    if ($("cropZoomVal")) $("cropZoomVal").textContent = `${cropState.zoom.toFixed(2)}x`;
+    const iw = imgObj.naturalWidth || imgObj.width;
+    const ih = imgObj.naturalHeight || imgObj.height;
+    if ($("cropMetaText")) {
+      $("cropMetaText").textContent = `原图 ${iw}×${ih} · 拖拽构图、滚轮/滑杆缩放，导出标准 1:1 正方形封面`;
+    }
+    $("coverCropModal").classList.remove("hidden");
+    requestAnimationFrame(() => renderCoverCropCanvas());
+  }
+
+  function closeCoverCropModal() {
+    if ($("coverCropModal")) $("coverCropModal").classList.add("hidden");
+    cropState.dragging = false;
+    document.body.classList.remove("crop-dragging");
+    try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+    cropState.zoom = cropState.appliedZoom || 1;
+    cropState.ox = cropState.appliedOx || 0;
+    cropState.oy = cropState.appliedOy || 0;
+  }
+
+  function confirmCoverCrop() {
+    if (!cropState.img) return;
+    clampCropOffsets();
+    const V = cropState.viewSize;
+    const B = cropState.boxSize;
+    const bx = (V - B) / 2;
+    const by = (V - B) / 2;
+    const iw = cropState.img.naturalWidth || cropState.img.width;
+    const ih = cropState.img.naturalHeight || cropState.img.height;
+    const baseScale = Math.max(B / iw, B / ih);
+    const effScale = baseScale * cropState.zoom;
+    const dw = iw * effScale;
+    const dh = ih * effScale;
+    const ix = V / 2 - dw / 2 + cropState.ox;
+    const iy = V / 2 - dh / 2 + cropState.oy;
+
+    const sx = Math.max(0, (bx - ix) / effScale);
+    const sy = Math.max(0, (by - iy) / effScale);
+    const sw = Math.min(iw - sx, B / effScale);
+    const sh = Math.min(ih - sy, B / effScale);
+
+    const outSize = 800;
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = outSize;
+    outCanvas.height = outSize;
+    const octx = outCanvas.getContext("2d");
+    octx.fillStyle = "#0b110e";
+    octx.fillRect(0, 0, outSize, outSize);
+    octx.imageSmoothingEnabled = true;
+    octx.imageSmoothingQuality = "high";
+    octx.drawImage(cropState.img, sx, sy, sw, sh, 0, 0, outSize, outSize);
+
+    const dataUrl = outCanvas.toDataURL("image/jpeg", 0.92);
+    const b64Part = dataUrl.split(",")[1] || "";
+    const sizeKb = Math.max(1, Math.round((b64Part.length * 3) / 4 / 1024));
+    cropState.appliedZoom = cropState.zoom;
+    cropState.appliedOx = cropState.ox;
+    cropState.appliedOy = cropState.oy;
+    state.customCover = {
+      dataUrl,
+      mime: "image/jpeg",
+      name: cropState.fileName,
+      sizeKb,
+      width: outSize,
+      height: outSize,
+    };
+    if (!state.customCoverEnabled) state.customCoverEnabled = true;
+    closeCoverCropModal();
+    updateStudioCoverUI();
+    toast(`已裁剪并应用 1:1 封面「${cropState.fileName}」（${outSize}×${outSize}，${sizeKb} KB）`);
+  }
+
+  async function handleCoverImageSelected(file) {
+    if (!file || !file.type.startsWith("image/")) {
+      toast("请选择 JPG / PNG / WebP 格式的图片作为封面", true);
+      return;
+    }
+    try {
+      const rawUrl = URL.createObjectURL(file);
+      const imgObj = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error("图片读取失败"));
+        im.src = rawUrl;
+      });
+      URL.revokeObjectURL(rawUrl);
+      if (!state.customCoverEnabled) applyCoverToggle(true);
+      openCoverCropModal(imgObj, file.name, true);
+    } catch (err) {
+      toast("封面加载失败：" + err.message, true);
+    }
+  }
+
+  // Bind cropper canvas drag, wheel zoom, slider & modal buttons
+  const cropCanvas = $("coverCropCanvas");
+  if (cropCanvas) {
+    cropCanvas.addEventListener("mousedown", (e) => e.preventDefault());
+    cropCanvas.addEventListener("selectstart", (e) => e.preventDefault());
+    cropCanvas.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !cropState.img) return;
+      e.preventDefault();
+      try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+      cropState.dragging = true;
+      document.body.classList.add("crop-dragging");
+      cropState.startX = e.clientX;
+      cropState.startY = e.clientY;
+      cropState.startOx = cropState.ox;
+      cropState.startOy = cropState.oy;
+      cropCanvas.classList.add("dragging");
+      try { cropCanvas.setPointerCapture?.(e.pointerId); } catch (_) {}
+    });
+    cropCanvas.addEventListener("pointermove", (e) => {
+      if (!cropState.dragging) return;
+      e.preventDefault();
+      cropState.ox = cropState.startOx + (e.clientX - cropState.startX);
+      cropState.oy = cropState.startOy + (e.clientY - cropState.startY);
+      renderCoverCropCanvas();
+    });
+    const endCropDrag = () => {
+      cropState.dragging = false;
+      cropCanvas.classList.remove("dragging");
+      document.body.classList.remove("crop-dragging");
+    };
+    cropCanvas.addEventListener("pointerup", endCropDrag);
+    cropCanvas.addEventListener("pointercancel", endCropDrag);
+
+    cropCanvas.addEventListener("wheel", (e) => {
+      if (!cropState.img) return;
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.12 : -0.12;
+      cropState.zoom = Math.max(1, Math.min(3.5, +(cropState.zoom + step).toFixed(2)));
+      if ($("cropZoomRange")) $("cropZoomRange").value = String(cropState.zoom);
+      if ($("cropZoomVal")) $("cropZoomVal").textContent = `${cropState.zoom.toFixed(2)}x`;
+      renderCoverCropCanvas();
+    }, { passive: false });
+  }
+
+  if ($("cropZoomRange")) {
+    $("cropZoomRange").addEventListener("input", (e) => {
+      cropState.zoom = Math.max(1, Math.min(3.5, parseFloat(e.target.value) || 1));
+      if ($("cropZoomVal")) $("cropZoomVal").textContent = `${cropState.zoom.toFixed(2)}x`;
+      renderCoverCropCanvas();
+    });
+  }
+  if ($("cropVinylGuide")) {
+    $("cropVinylGuide").addEventListener("change", () => renderCoverCropCanvas());
+  }
+  if ($("cropResetBtn")) {
+    $("cropResetBtn").addEventListener("click", () => {
+      cropState.zoom = 1;
+      cropState.ox = 0;
+      cropState.oy = 0;
+      if ($("cropZoomRange")) $("cropZoomRange").value = "1";
+      if ($("cropZoomVal")) $("cropZoomVal").textContent = "1.00x";
+      renderCoverCropCanvas();
+    });
+  }
+  if ($("closeCropModal")) $("closeCropModal").addEventListener("click", closeCoverCropModal);
+  if ($("cancelCropBtn")) $("cancelCropBtn").addEventListener("click", closeCoverCropModal);
+  if ($("confirmCropBtn")) $("confirmCropBtn").addEventListener("click", confirmCoverCrop);
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("coverCropModal") && !$("coverCropModal").classList.contains("hidden")) {
+      closeCoverCropModal();
+    }
+  });
+
+  if ($("stCoverEnableChk")) {
+    $("stCoverEnableChk").addEventListener("change", (e) => {
+      applyCoverToggle(e.target.checked);
+    });
+  }
+  if ($("stPickCoverBtn")) {
+    $("stPickCoverBtn").addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      $("stCoverFileInput").click();
+    });
+  }
+  if ($("stRecropCoverBtn")) {
+    $("stRecropCoverBtn").addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      if (cropState.img) openCoverCropModal(cropState.img, cropState.fileName, false);
+    });
+  }
+  if ($("stCoverThumbBox")) {
+    const tb = $("stCoverThumbBox");
+    tb.addEventListener("click", () => $("stCoverFileInput").click());
+    ["dragenter", "dragover"].forEach((ev) => tb.addEventListener(ev, (e) => { e.preventDefault(); tb.classList.add("drag-over"); }));
+    ["dragleave", "drop"].forEach((ev) => tb.addEventListener(ev, (e) => { e.preventDefault(); tb.classList.remove("drag-over"); }));
+    tb.addEventListener("drop", (e) => {
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) handleCoverImageSelected(f);
+    });
+  }
+  if ($("stCoverFileInput")) {
+    $("stCoverFileInput").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) handleCoverImageSelected(f);
+      e.target.value = "";
+    });
+  }
+  if ($("stClearCoverBtn")) {
+    $("stClearCoverBtn").addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      state.customCover = null;
+      cropState.img = null;
+      cropState.appliedZoom = 1;
+      cropState.appliedOx = 0;
+      cropState.appliedOy = 0;
+      updateStudioCoverUI();
+      toast("已清除自定义封面");
+    });
+  }
+
+  // Restore persisted waveform toggle preference & bind waveform interactions
+  let savedWave = true;
+  try {
+    if (localStorage.getItem("lyricos_wave_open") === "0") savedWave = false;
+  } catch (_) {}
+  applyWaveVisibility(savedWave, false);
+
+  if ($("tmWaveToggleBtn")) {
+    $("tmWaveToggleBtn").addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      applyWaveVisibility(!timerState.waveVisible, true);
+    });
+  }
+  if ($("tmWaveZoomBtn")) {
+    $("tmWaveZoomBtn").addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      timerState.waveZoom = !timerState.waveZoom;
+      $("tmWaveZoomBtn").textContent = timerState.waveZoom ? "局部 ±12s" : "全景视图";
+      $("tmWaveZoomBtn").classList.toggle("emerald-btn", timerState.waveZoom);
+      drawTimerWaveform();
+    });
+  }
+
+  const waveBox = $("tmWaveBox");
+  if (waveBox) {
+    function seekFromWaveEvent(e) {
+      const rect = waveBox.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const dur = (Number.isFinite(audio.duration) && audio.duration > 0) ? audio.duration : timerState.waveDuration;
+      if (dur <= 0 || !audio.src) return;
+      const { start, end } = getWaveTimeRange(dur);
+      const targetSec = Math.max(0, Math.min(dur, start + frac * (end - start)));
+      audio.currentTime = targetSec;
+      updateTimerClockUI();
+    }
+
+    waveBox.addEventListener("pointermove", (e) => {
+      const rect = waveBox.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      timerState.waveHoverX = frac;
+      const dur = (Number.isFinite(audio.duration) && audio.duration > 0) ? audio.duration : timerState.waveDuration;
+      const tip = $("tmWaveTip");
+      if (tip && dur > 0) {
+        const { start, end } = getWaveTimeRange(dur);
+        const t = start + frac * (end - start);
+        tip.textContent = fmtLrcTime(t);
+        tip.style.left = `${Math.max(36, Math.min(rect.width - 36, frac * rect.width))}px`;
+        tip.classList.remove("hidden");
+      }
+      if (timerState.waveDragging) seekFromWaveEvent(e);
+      drawTimerWaveform();
+    });
+
+    waveBox.addEventListener("pointerleave", () => {
+      timerState.waveHoverX = null;
+      timerState.waveDragging = false;
+      if ($("tmWaveTip")) $("tmWaveTip").classList.add("hidden");
+      drawTimerWaveform();
+    });
+
+    waveBox.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      timerState.waveDragging = true;
+      try { waveBox.setPointerCapture?.(e.pointerId); } catch (_) {}
+      seekFromWaveEvent(e);
+    });
+
+    const endWaveDrag = () => { timerState.waveDragging = false; };
+    waveBox.addEventListener("pointerup", endWaveDrag);
+    waveBox.addEventListener("pointercancel", endWaveDrag);
+    window.addEventListener("resize", () => drawTimerWaveform());
+  }
+
+  // Global keyboard shortcuts inside Manual Timing tab
+  window.addEventListener("keydown", (e) => {
+    if (state.activeTab !== "timer") return;
+    if (
+      !$("qrModal").classList.contains("hidden") ||
+      !$("matchModal").classList.contains("hidden") ||
+      !$("lyricModal").classList.contains("hidden") ||
+      ($("coverCropModal") && !$("coverCropModal").classList.contains("hidden"))
+    ) {
+      if (e.key === "Escape" && $("coverCropModal") && !$("coverCropModal").classList.contains("hidden")) {
+        closeCoverCropModal();
+      }
+      return;
+    }
+    const tag = e.target ? e.target.tagName : "";
+    const isTextField = tag === "TEXTAREA" || tag === "SELECT" || (tag === "INPUT" && e.target.type !== "range" && e.target.type !== "checkbox");
+    if (isTextField) return;
+    if (timerState.mode === "raw") return;
+
+    if (e.code === "Space") {
+      e.preventDefault();
+      if (document.activeElement && document.activeElement.tagName === "BUTTON") {
+        document.activeElement.blur();
+      }
+      toggleTimerPlay();
+    } else if (e.key === "Enter" && timerState.mode === "tap") {
+      e.preventDefault();
+      if (document.activeElement && document.activeElement.tagName === "BUTTON") {
+        document.activeElement.blur();
+      }
+      tapCurrentTimerLine();
+    } else if ((e.key === "Backspace" || ((e.key === "z" || e.key === "Z") && !e.ctrlKey && !e.metaKey)) && timerState.mode === "tap") {
+      e.preventDefault();
+      undoLastTimerTap();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      seekTimerBy(e.shiftKey ? -5 : -2);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      seekTimerBy(e.shiftKey ? 5 : 2);
+    } else if (e.key === "ArrowUp" && timerState.mode === "tap") {
+      e.preventDefault();
+      moveTimerCursor(-1);
+    } else if (e.key === "ArrowDown" && timerState.mode === "tap") {
+      e.preventDefault();
+      moveTimerCursor(1);
+    }
+  });
+})();
 
 // ==================== Tasks & Backups Polling ====================
 async function refreshTasks() {
@@ -1596,6 +3328,27 @@ function renderTasksUI() {
       const fin = state.tasks.find((t) => t.id === prevId);
       if (fin) {
         toast(fin.message, fin.status === "error");
+        // If studio_upload replaced an old cloud songId, auto-rebind Studio & Timer to the new live songId!
+        if (fin.kind === "studio_upload" && fin.status === "done" && fin.result && fin.result.newSongId) {
+          const oldId = fin.result.replacedOldSid;
+          const newId = fin.result.newSongId;
+          const newFname = fin.result.uploadFilename;
+          if (oldId && newId && oldId !== newId) {
+            if (state.studioCloudSource && Number(state.studioCloudSource.songId) === Number(oldId)) {
+              state.studioCloudSource.songId = newId;
+              if (newFname) state.studioCloudSource.fileName = newFname;
+              renderStudioSourceUI();
+            }
+            if ($("stReplaceSid") && $("stReplaceSid").value.trim() === String(oldId)) {
+              $("stReplaceSid").value = String(newId);
+            }
+            if (timerState.cloudSong && Number(timerState.cloudSong.songId) === Number(oldId)) {
+              timerState.cloudSong.songId = newId;
+              if (newFname) timerState.cloudSong.fileName = newFname;
+              updateTimerSourceBadge("已同步最新云盘版本");
+            }
+          }
+        }
         if (["scan", "studio_upload", "batch_embed"].includes(fin.kind) && ["done", "partial"].includes(fin.status)) {
           loadCachedScan();
         }

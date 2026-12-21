@@ -57,6 +57,52 @@ class LyricOSHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_range_bytes(self, data: bytes, ctype: str):
+        total = len(data)
+        range_hdr = self.headers.get("Range")
+        if range_hdr and range_hdr.startswith("bytes="):
+            try:
+                spec = range_hdr[6:].split(",")[0].strip()
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else total - 1
+                start = max(0, min(start, total - 1))
+                end = max(start, min(end, total - 1))
+                chunk = data[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            except Exception:
+                pass
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _decode_cover_meta(self, meta: dict):
+        b64 = (meta.get("coverBase64") or "").strip()
+        mime = (meta.get("coverMime") or "").strip()
+        if not b64:
+            return None, ""
+        if b64.startswith("data:") and "," in b64:
+            hdr, b64 = b64.split(",", 1)
+            if ";" in hdr:
+                mime = hdr[5:].split(";", 1)[0]
+        try:
+            raw = base64.b64decode(b64)
+            return (raw if len(raw) > 32 else None), mime
+        except Exception:
+            return None, ""
+
     def _read_framed_binary(self):
         clen = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(clen)
@@ -94,6 +140,15 @@ class LyricOSHandler(BaseHTTPRequestHandler):
             if path == "/api/lyric/get":
                 sid = int((qs.get("id") or ["0"])[0])
                 return self._send_json(SERVICE.get_track_lyric(sid))
+
+            if path == "/api/audio/stream":
+                sid = int((qs.get("id") or ["0"])[0])
+                if not sid:
+                    return self._send_json({"error": "缺少 songId"}, status=400)
+                if not SERVICE.get_session().get("logged_in"):
+                    return self._send_json({"error": "请先扫码登录网易云音乐以调取云盘音频"}, status=401)
+                raw, ctype, _ = SERVICE.get_playable_audio_stream(sid)
+                return self._send_range_bytes(raw, ctype)
 
             if path == "/api/search":
                 q = (qs.get("q") or [""])[0]
@@ -209,23 +264,31 @@ class LyricOSHandler(BaseHTTPRequestHandler):
                     ext = pulled_ext or ext or "mp3"
                 if not raw:
                     return self._send_json({"error": "请先拖入本地音频文件，或绑定云盘原音源"}, status=400)
+                cover_bytes, cover_mime = self._decode_cover_meta(meta)
                 out_bytes, out_ext, converted = prepare_and_embed_audio(
                     raw, ext,
                     meta.get("lyrics") or "",
                     meta.get("title") or "",
                     meta.get("artist") or "",
                     meta.get("album") or "",
+                    cover_bytes=cover_bytes,
+                    cover_mime=cover_mime,
                 )
                 out_name = f"{meta.get('title') or Path(fname).stem}.{out_ext}"
                 ctype = "audio/flac" if out_ext == "flac" else "audio/mpeg"
                 return self._send_bytes(
                     out_bytes, ctype, download_name=out_name,
-                    extra_headers={"X-Output-Ext": out_ext, "X-Converted": "1" if converted else "0"},
+                    extra_headers={
+                        "X-Output-Ext": out_ext,
+                        "X-Converted": "1" if converted else "0",
+                        "X-Has-Cover": "1" if cover_bytes else "0",
+                    },
                 )
 
             if path == "/api/studio/upload":
                 meta, raw = self._read_framed_binary()
                 fname = meta.get("filename") or "audio.mp3"
+                cover_bytes, cover_mime = self._decode_cover_meta(meta)
                 tid = SERVICE.start_studio_upload(
                     raw_bytes=raw,
                     filename=fname,
@@ -237,6 +300,8 @@ class LyricOSHandler(BaseHTTPRequestHandler):
                     sync_playlists=bool(meta.get("syncPlaylists", True)),
                     delete_old=bool(meta.get("deleteOld", False)),
                     cloud_source_sid=meta.get("cloudSongId") or meta.get("replaceOldSid"),
+                    cover_bytes=cover_bytes,
+                    cover_mime=cover_mime,
                 )
                 return self._send_json({"taskId": tid})
 

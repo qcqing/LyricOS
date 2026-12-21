@@ -33,6 +33,7 @@
         <button class="nav-pill active" data-tab="dashboard">总览</button>
         <button class="nav-pill" data-tab="library">云盘体检</button>
         <button class="nav-pill" data-tab="studio">内嵌直传</button>
+        <button class="nav-pill" data-tab="timer">手动打轴</button>
         <button class="nav-pill" data-tab="tasks">任务与备份</button>
       </div>
     </div>
@@ -245,7 +246,7 @@
               <th>歌曲信息</th>
               <th>专辑 / 原文件名</th>
               <th style="width:155px;">歌词状态</th>
-              <th style="width:210px; text-align:right;">操作</th>
+              <th style="width:290px; text-align:right;">操作</th>
             </tr>
           </thead>
           <tbody id="libraryTbody">
@@ -276,6 +277,33 @@
           </div>
 
           <div class="form-stack">
+            <!-- Optional Custom Album Cover (1:1 Cropper) -->
+            <div class="st-cover-box" id="stCoverBox">
+              <div class="st-cover-head">
+                <label class="toggle-label st-cover-toggle">
+                  <input type="checkbox" id="stCoverEnableChk" />
+                  <span>自定义封面（1:1 裁剪）</span>
+                </label>
+                <span class="st-cover-tag" id="stCoverStateTag">已关闭</span>
+              </div>
+              <div class="st-cover-body hidden" id="stCoverBody">
+                <div class="st-cover-thumb" id="stCoverThumbBox" title="点击或拖拽图片到此（支持 JPG / PNG / WebP）">
+                  <img id="stCoverImg" class="hidden" alt="自定义封面预览" />
+                  <span class="st-cover-ph" id="stCoverPh">🖼</span>
+                </div>
+                <div class="st-cover-meta">
+                  <div class="st-cover-status" id="stCoverStatus">未选择图片（点击或拖入 JPG / PNG / WebP）</div>
+                  <div class="st-cover-btns">
+                    <button class="shift-btn emerald-btn" id="stPickCoverBtn" type="button">选图裁剪</button>
+                    <button class="shift-btn hidden" id="stRecropCoverBtn" type="button">重新裁剪</button>
+                    <button class="shift-btn hidden" id="stClearCoverBtn" type="button">清除</button>
+                    <input type="file" id="stCoverFileInput" accept="image/jpeg,image/png,image/webp,image/bmp" class="hidden" />
+                  </div>
+                  <div class="st-cover-hint">无损写入 MP3/FLAC（本地/手机/车机生效，未匹配网易云盘在线暂不显示）</div>
+                </div>
+              </div>
+            </div>
+
             <label class="field">
               <span>歌曲标题 (Title)</span>
               <input type="text" id="stTitle" class="glass-input" placeholder="例如：十万次心跳" />
@@ -333,10 +361,13 @@
               <h3 class="bento-title">3. 歌词时间轴与直传</h3>
               <p class="bento-sub" id="stLrcStats">可直接粘贴或拖入 .lrc 文件</p>
             </div>
-            <label class="mini-pill-btn cursor-pointer">
-              导入 .lrc
-              <input type="file" id="stLrcFileInput" accept=".lrc,.txt" class="hidden" />
-            </label>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button class="mini-pill-btn emerald-pill" id="stGoTimerBtn" type="button" title="带着当前音频与歌词进入手动打轴工作台">手动打轴 ⏱</button>
+              <label class="mini-pill-btn cursor-pointer">
+                导入 .lrc
+                <input type="file" id="stLrcFileInput" accept=".lrc,.txt" class="hidden" />
+              </label>
+            </div>
           </div>
 
           <div class="lrc-tools">
@@ -371,7 +402,167 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 4: TASKS & BACKUPS ==================== -->
+    <!-- ==================== TAB 4: MANUAL TIMELINE / TAP-TO-SYNC STUDIO ==================== -->
+    <section class="view" id="view-timer">
+      <div class="timer-topbar">
+        <div class="timer-source-status">
+          <span class="status-dot" id="tmSourceDot"></span>
+          <span id="tmSourceBadge">未载入音频 · 可在右侧上传本地音频或直连网易云音乐</span>
+        </div>
+        <div class="hotkey-bar" aria-label="快捷键提示">
+          <span class="hk"><kbd>Space</kbd> 播放/暂停</span>
+          <span class="hk"><kbd>Enter</kbd> 打轴下一行</span>
+          <span class="hk"><kbd>Backspace</kbd> 撤回重打</span>
+          <span class="hk"><kbd>←</kbd><kbd>→</kbd> 进退 2s</span>
+          <span class="hk"><kbd>↑</kbd><kbd>↓</kbd> 切换行</span>
+        </div>
+      </div>
+
+      <div class="timer-grid">
+        <!-- Left: Interactive Lyric Timeline Stage -->
+        <div class="bento-card matte-card timer-stage-card">
+          <div class="timer-stage-head">
+            <div class="timer-mode-tabs" id="tmModeTabs">
+              <button class="filter-pill active" data-tmode="tap" type="button">打轴模式</button>
+              <button class="filter-pill" data-tmode="raw" type="button">纯文本编辑</button>
+              <button class="filter-pill" data-tmode="preview" type="button">滚动预览</button>
+            </div>
+            <div class="timer-stage-tools">
+              <select id="tmOffsetSel" class="mini-select" title="按键打轴补偿：负值提前（抵消听觉/耳机延迟），正值延后（抵消预判抢拍）">
+                <option value="-0.25">补偿 -0.25s（蓝牙/慢拍）</option>
+                <option value="-0.12" selected>补偿 -0.12s（推荐）</option>
+                <option value="-0.05">补偿 -0.05s</option>
+                <option value="0">无补偿 0.00s</option>
+                <option value="0.05">补偿 +0.05s</option>
+                <option value="0.12">补偿 +0.12s（抢拍）</option>
+                <option value="0.25">补偿 +0.25s（大幅抢拍）</option>
+              </select>
+              <button class="shift-btn" data-tm-shift="-0.2" type="button" title="将全部已打轴行整体提前 0.2 秒">整体-0.2s</button>
+              <button class="shift-btn" data-tm-shift="0.2" type="button" title="将全部已打轴行整体延后 0.2 秒">整体+0.2s</button>
+              <button class="shift-btn" id="tmSyncFromStudioBtn" type="button" title="从「内嵌直传」工坊同步当前音频与歌词">从工坊同步</button>
+              <button class="shift-btn danger-btn" id="tmResetAllBtn" type="button" title="保留歌词文字，清空全部时间轴并从头重打">清空重打</button>
+            </div>
+          </div>
+
+          <!-- Sub-panel A: Interactive Line-by-Line Tap Mode -->
+          <div class="tm-panel" id="tmTapPanel">
+            <div class="tm-lines-list" id="tmLinesList">
+              <div class="empty-hint">暂无歌词行。你可以在右侧选择云盘歌曲载入歌词、点上方「从工坊同步」，或切到「纯文本编辑」粘贴歌词（一句一行）后开始按 Space + Enter 打轴。</div>
+            </div>
+            <div class="tm-list-foot">
+              <button class="mini-pill-btn" id="tmAddLineBtn" type="button">+ 新增一行歌词</button>
+              <span class="muted">提示：单击任意行可切换打轴起点；直接点击文字框可即时修改错别字（按 Esc 退出文字编辑恢复打轴快捷键）</span>
+            </div>
+          </div>
+
+          <!-- Sub-panel B: Bulk Plain-Text / LRC Edit Mode -->
+          <div class="tm-panel hidden" id="tmRawPanel">
+            <p class="bento-sub" style="margin-bottom:10px;">一句一行自由修改歌词（支持直接粘贴纯歌词、带时间轴的 LRC 或在右侧拉取的官方歌词）：</p>
+            <textarea id="tmRawTextarea" class="lrc-editor tm-raw-editor" placeholder="在这里粘贴或修改歌词，一句一行&#10;例如：&#10;霓虹漫过 呼吸重现&#10;数细弱脉搏声绵延&#10;告别最漫长这一天"></textarea>
+            <div class="tm-raw-actions">
+              <button class="action-pill emerald" id="tmApplyKeepBtn" type="button">应用到打轴列表（保留已有时间轴）</button>
+              <button class="action-pill dark" id="tmApplyResetBtn" type="button">应用并清空时间轴（从头重打）</button>
+            </div>
+          </div>
+
+          <!-- Sub-panel C: Live Rolling Preview Mode -->
+          <div class="tm-panel hidden" id="tmPreviewPanel">
+            <div class="tm-preview-list" id="tmPreviewList">
+              <div class="empty-hint">暂无已打轴歌词，切回「打轴模式」按 Enter 打轴后即可在此实时试听滚动效果</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Audio Source, Live Tap HUD & Export/Upload Controls -->
+        <div class="bento-card emerald-studio-card timer-side-card">
+          <div class="tm-section">
+            <div class="tm-sec-title">1. 音频与歌词来源</div>
+            <div class="tm-source-actions">
+              <button class="mini-pill-btn emerald-pill" id="tmLocalFileBtn" type="button">上传本地音频</button>
+              <input type="file" id="tmLocalFileInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff" class="hidden" />
+              <button class="mini-pill-btn" id="tmLoadCloudLyricBtn" type="button" title="拉取当前选中云盘歌曲的现有歌词到打轴列表">拉取当前歌曲歌词</button>
+            </div>
+
+            <div class="tm-cloud-picker">
+              <input type="text" id="tmCloudSearch" class="glass-input sm" placeholder="搜索并调取网易云盘音频（或输入网易云 songId）..." />
+              <div class="tm-cloud-dropdown" id="tmCloudList">
+                <div class="empty-hint sm">登录并体检云盘后，可在此直接点选云盘歌曲加载音频</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="tm-section tm-hud-box">
+            <div class="tm-hud-top">
+              <span class="hero-eyebrow" style="margin-bottom:0;">LIVE TIMECODE</span>
+              <span class="chip mini-chip" id="tmProgressText">已打轴 0 / 0 行</span>
+            </div>
+            <div class="tm-live-clock" id="tmLiveClock">00:00.000</div>
+            <div class="progress-rail" style="margin-bottom:12px;">
+              <div class="progress-fill" id="tmProgressFill" style="width: 0%"></div>
+            </div>
+            <div class="tm-tap-btns">
+              <button class="btn-glass-white" id="tmTapBtn" type="button">↵ 打轴当前行 (Enter)</button>
+              <button class="btn-glass-dark" id="tmUndoBtn" type="button" title="撤销上一行时间轴并回退 2 秒重打">↶ 撤回重打</button>
+            </div>
+          </div>
+
+          <div class="tm-section">
+            <div class="tm-sec-title">2. 完成导出 / 嵌入上传</div>
+            <div class="studio-footer-actions" style="margin-top:8px;">
+              <button class="btn-glass-white full" id="tmSendUploadBtn" type="button">填入工坊 · 立即嵌入并上传网易云盘</button>
+              <div class="tm-export-row">
+                <button class="btn-glass-dark" id="tmCopyBtn" type="button">复制歌词</button>
+                <button class="btn-glass-dark" id="tmSaveLrcBtn" type="button">保存 .lrc</button>
+                <button class="btn-glass-dark" id="tmSaveTxtBtn" type="button">保存 .txt</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Collapsible Emerald-Glass Audio Waveform Reference Bar -->
+      <div class="timer-wave-wrap matte-card" id="tmWaveWrap">
+        <div class="tm-wave-head">
+          <span class="tm-wave-status" id="tmWaveStatus">音频波形参考 · 载入音频后自动生成（点击或拖动波形可精准跳播）</span>
+          <div class="tm-wave-legend">
+            <span class="tm-wave-key"><i class="wk-played"></i>已播</span>
+            <span class="tm-wave-key"><i class="wk-mark"></i>已打轴刻度</span>
+            <button class="shift-btn" id="tmWaveZoomBtn" type="button" title="切换全景波形 / 局部 ±12s 精细跟随波形">全景视图</button>
+          </div>
+        </div>
+        <div class="tm-wave-canvas-box" id="tmWaveBox">
+          <canvas id="tmWaveCanvas"></canvas>
+          <div class="tm-wave-tip hidden" id="tmWaveTip">00:00.000</div>
+        </div>
+      </div>
+
+      <!-- Bottom Floating Glass Audio Transport Bar -->
+      <div class="timer-player-bar matte-card">
+        <button class="tm-play-btn" id="tmPlayBtn" type="button" title="播放 / 暂停 (Space)">▶</button>
+        <div class="tm-seek-nudge">
+          <button class="shift-btn" data-seek="-5" type="button">-5s</button>
+          <button class="shift-btn" data-seek="-2" type="button">-2s</button>
+          <button class="shift-btn" data-seek="2" type="button">+2s</button>
+          <button class="shift-btn" data-seek="5" type="button">+5s</button>
+        </div>
+        <span class="tm-time-label" id="tmCurTime">00:00.0</span>
+        <input type="range" id="tmSeekBar" class="tm-seek-bar" min="0" max="1000" value="0" step="1" />
+        <span class="tm-time-label" id="tmDurTime">00:00.0</span>
+        <select id="tmSpeedSel" class="mini-select" title="播放倍速（慢速 0.75x 适合快歌精准打轴）">
+          <option value="0.75">0.75x 慢速</option>
+          <option value="1" selected>1.0x 原速</option>
+          <option value="1.25">1.25x 倍速</option>
+        </select>
+        <button class="shift-btn emerald-btn" id="tmWaveToggleBtn" type="button" title="一键显示或隐藏音频波形参考（自动记住偏好）">波形：开</button>
+        <label class="tm-vol-wrap" title="音量">
+          <span>🔊</span>
+          <input type="range" id="tmVolBar" class="tm-vol-bar" min="0" max="1" step="0.05" value="0.85" />
+        </label>
+        <audio id="tmAudio" preload="auto"></audio>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: TASKS & BACKUPS ==================== -->
     <section class="view" id="view-tasks">
       <div class="tasks-grid">
         <div class="bento-card matte-card">
@@ -459,6 +650,44 @@
         <button class="close-btn" id="closeLyricModal">✕</button>
       </div>
       <pre class="lyric-preview-box" id="lyricPreviewBox"></pre>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: 1:1 ALBUM COVER CROPPER ==================== -->
+  <div class="modal-backdrop hidden" id="coverCropModal">
+    <div class="modal-card glass-modal emerald-border crop-modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>裁剪 1:1 专辑封面</h3>
+          <p class="bento-sub" id="cropMetaText">拖拽画面构图 · 滚轮或滑杆缩放 · 自动导出 1:1 标准正方形</p>
+        </div>
+        <button class="close-btn" id="closeCropModal" type="button">✕</button>
+      </div>
+
+      <div class="crop-stage-wrap">
+        <canvas id="coverCropCanvas" width="340" height="340"></canvas>
+      </div>
+
+      <div class="crop-controls">
+        <div class="crop-zoom-row">
+          <span class="muted">缩放</span>
+          <input type="range" id="cropZoomRange" class="tm-seek-bar" min="1" max="3.5" step="0.01" value="1" />
+          <span class="crop-zoom-val" id="cropZoomVal">1.00x</span>
+          <button class="shift-btn" id="cropResetBtn" type="button">居中重置</button>
+        </div>
+        <div class="crop-opts-row">
+          <label class="toggle-label">
+            <input type="checkbox" id="cropVinylGuide" checked />
+            <span>显示网易云黑胶圆盘参考线（防止主体被圆盘切边）</span>
+          </label>
+          <span class="chip mini-chip">800 × 800 (1:1)</span>
+        </div>
+      </div>
+
+      <div class="crop-actions">
+        <button class="btn-glass-dark" id="cancelCropBtn" type="button">取消</button>
+        <button class="btn-glass-white" id="confirmCropBtn" type="button">确认裁剪并应用封面</button>
+      </div>
     </div>
   </div>
 
