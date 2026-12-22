@@ -121,6 +121,8 @@ class LyricOSService:
         self.qr_sessions = {}  # unikey -> NeteaseEAPI instance
         self.tasks = {}        # task_id -> task state dict
         self.audio_cache = OrderedDict()  # song_id -> (bytes, content_type, ext)
+        self.lyric_cache = OrderedDict()  # song_id -> lyric response dict
+        self._audio_inflight = {}         # song_id -> threading.Event (dedup concurrent downloads)
         self.replaced_id_map = {}         # old_song_id -> latest_new_song_id
         self.user_info = None
         self._last_session_try = 0.0
@@ -391,37 +393,123 @@ class LyricOSService:
             self._update_task(tid, status="error", message=f"体检失败: {e}", log=f"错误: {e}")
 
     # --- Lyric Preview & Catalog Search ---
-    def get_track_lyric(self, song_id: int):
-        cli = self._new_client()
-        lr = cli.eapi_request("/api/song/lyric", {"id": song_id, "lv": -1, "tv": -1, "rv": -1}, timeout=20)
-        std = (lr.get("lrc") or {}).get("lyric") or ""
-        tlyric = (lr.get("tlyric") or {}).get("lyric") or ""
-        ok, lines, info = has_real_lyrics(std)
-        if ok:
-            has_tr = has_valid_translation(tlyric)
-            bilingual = merge_bilingual_lrc(std, tlyric, mode="interleave") if has_tr else std
-            return {
-                "source": "official",
-                "lyric": std,
-                "tlyric": tlyric if has_tr else "",
-                "bilingualLyric": bilingual,
-                "hasTranslation": has_tr,
-                "lines": lines,
-                "info": f"{info}（含官方中文译文）" if has_tr else info,
-            }
-        if self.get_session().get("logged_in"):
-            uid = self.user_info["uid"]
+    def _resolve_stale_cloud_id(self, cli: NeteaseEAPI, stale_sid: int, title_hint: str = "") -> int | None:
+        """If a cached cloud songId returned 404 (e.g. replaced by a newer upload), locate the latest live songId by title and auto-patch cache."""
+        if not self.get_session().get("logged_in"):
+            return None
+        title = (title_hint or "").strip()
+        cache = self.get_cached_scan()
+        if not title and cache:
+            hit_c = next((s for s in (cache.get("songs") or []) if int(s.get("songId") or 0) == int(stale_sid)), None)
+            if hit_c:
+                title = (hit_c.get("songName") or "").strip()
+        if not title:
+            return None
+        norm_t = _norm(title)
+        if not norm_t:
+            return None
+
+        live_item = None
+        for offset in (0, 50, 100):
             try:
-                clr = cli.eapi_request("/api/cloud/lyric/get", {"userId": uid, "songId": song_id, "lv": 0, "kv": 0, "tv": 0}, timeout=20)
-                cl = clr.get("lrc")
-                if isinstance(cl, dict):
-                    cl = cl.get("lyric") or ""
-                cok, clines, cinfo = has_real_lyrics(cl or "")
-                if cok:
-                    return {"source": "cloud_private", "lyric": cl, "tlyric": "", "lines": clines, "info": f"云盘私有 · {cinfo}"}
+                res = cli.eapi_request("/api/v1/cloud/get", {"limit": 50, "offset": offset}, timeout=15, retries=1)
+                batch = res.get("data") or []
             except Exception:
-                pass
-        return {"source": "none", "lyric": std, "tlyric": tlyric, "lines": 0, "info": info}
+                break
+            for it in batch:
+                if _norm(it.get("songName") or "") == norm_t and it.get("songId"):
+                    live_item = it
+                    break
+            if live_item or not res.get("hasMore") or not batch:
+                break
+
+        if not live_item:
+            return None
+        new_sid = int(live_item["songId"])
+        if new_sid == int(stale_sid):
+            return None
+
+        with self.lock:
+            self.replaced_id_map[int(stale_sid)] = new_sid
+        # Auto-heal local scan cache so subsequent clicks use the fresh songId directly
+        if cache:
+            changed = False
+            for s in (cache.get("songs") or []):
+                if int(s.get("songId") or 0) == int(stale_sid):
+                    s["songId"] = new_sid
+                    if live_item.get("fileName"):
+                        s["fileName"] = live_item["fileName"]
+                    changed = True
+            if changed:
+                try:
+                    self._save_scan_cache(cache)
+                except Exception:
+                    pass
+        print(f"[LyricOS] 自动修复过期云盘 songId: {stale_sid} -> {new_sid} ({title})", flush=True)
+        return new_sid
+
+    def get_track_lyric(self, song_id: int, title_hint: str = ""):
+        sid = self.resolve_latest_song_id(int(song_id))
+        with self.lock:
+            cached = self.lyric_cache.get(sid)
+            if cached is not None:
+                self.lyric_cache.move_to_end(sid)
+                return dict(cached)
+
+        cli = self._new_client()
+
+        def _query(target_sid: int):
+            lr = cli.eapi_request("/api/song/lyric", {"id": target_sid, "lv": -1, "tv": -1, "rv": -1}, timeout=20)
+            std = (lr.get("lrc") or {}).get("lyric") or ""
+            tlyric = (lr.get("tlyric") or {}).get("lyric") or ""
+            ok, lines, info = has_real_lyrics(std)
+            if ok:
+                has_tr = has_valid_translation(tlyric)
+                bilingual = merge_bilingual_lrc(std, tlyric, mode="interleave") if has_tr else std
+                return {
+                    "source": "official",
+                    "lyric": std,
+                    "tlyric": tlyric if has_tr else "",
+                    "bilingualLyric": bilingual,
+                    "hasTranslation": has_tr,
+                    "lines": lines,
+                    "info": f"{info}（含官方中文译文）" if has_tr else info,
+                    "resolvedSongId": target_sid,
+                }
+            if self.get_session().get("logged_in"):
+                uid = self.user_info["uid"]
+                try:
+                    clr = cli.eapi_request("/api/cloud/lyric/get", {"userId": uid, "songId": target_sid, "lv": 0, "kv": 0, "tv": 0}, timeout=20)
+                    cl = clr.get("lrc")
+                    if isinstance(cl, dict):
+                        cl = cl.get("lyric") or ""
+                    cok, clines, cinfo = has_real_lyrics(cl or "")
+                    if cok:
+                        return {
+                            "source": "cloud_private",
+                            "lyric": cl,
+                            "tlyric": "",
+                            "lines": clines,
+                            "info": f"云盘私有 · {cinfo}",
+                            "resolvedSongId": target_sid,
+                        }
+                except Exception:
+                    pass
+            return {"source": "none", "lyric": std, "tlyric": tlyric, "lines": 0, "info": info, "resolvedSongId": target_sid}
+
+        res = _query(sid)
+        if res["source"] == "none":
+            live_sid = self._resolve_stale_cloud_id(cli, sid, title_hint=title_hint)
+            if live_sid and live_sid != sid:
+                res = _query(live_sid)
+        if res.get("source") != "none":
+            cache_sid = int(res.get("resolvedSongId") or sid)
+            with self.lock:
+                self.lyric_cache[cache_sid] = dict(res)
+                self.lyric_cache.move_to_end(cache_sid)
+                while len(self.lyric_cache) > 40:
+                    self.lyric_cache.popitem(last=False)
+        return res
 
     def search_catalog(self, query: str, artist_mode: bool = False, limit: int = 10):
         query = (query or "").strip()
@@ -634,66 +722,121 @@ class LyricOSService:
         rr.raise_for_status()
         return rr.content, ext
 
-    def get_playable_audio_stream(self, song_id: int) -> tuple[bytes, str, str]:
-        """
-        Fetch & LRU-cache a browser-seekable audio stream for a NetEase cloud/catalog songId.
-        Raw ADTS .aac / .wma / .ape streams are transcoded to seekable MP3 via FFmpeg if available.
-        """
-        sid = self.resolve_latest_song_id(int(song_id))
-        with self.lock:
-            cached = self.audio_cache.get(sid)
-            if cached is not None:
-                self.audio_cache.move_to_end(sid)
-                return cached
-
-        cli = self._new_client()
-        u = cli.eapi_request("/api/song/enhance/player/url/v1", {
-            "ids": json.dumps([sid]), "level": "exhigh", "encodeType": "mp3",
-        })
-        d0 = (u.get("data") or [{}])[0]
-        if not d0.get("url"):
-            u = cli.eapi_request("/api/song/enhance/player/url/v1", {
-                "ids": json.dumps([sid]), "level": "lossless", "encodeType": "flac",
-            })
-            d0 = (u.get("data") or [{}])[0]
-        if not d0.get("url"):
-            raise RuntimeError("无法获取该歌曲的网易云音频流（可能受版权限制，建议改用本地上传音频）")
-
-        ext = (d0.get("type") or "mp3").lower().lstrip(".")
-        dl_url = d0["url"].replace("http://", "https://")
-        rr = requests.get(
-            dl_url,
-            headers={"User-Agent": "NeteaseMusicDesktop/3.1.41.205564", "Referer": "https://music.163.com/"},
-            timeout=(15, 120),
-        )
-        rr.raise_for_status()
-        raw = rr.content
-        real_ext = detect_real_ext(raw, ext)
-
-        # Ensure browser <audio> can cleanly seek (raw ADTS .aac / .wma / .ape cannot seek reliably)
-        if real_ext not in ("mp3", "flac", "m4a", "mp4", "wav", "ogg", "opus", "webm") and find_ffmpeg():
-            raw = convert_audio_via_ffmpeg(raw, real_ext, "mp3")
-            real_ext = "mp3"
-
-        ctype_map = {
-            "mp3": "audio/mpeg",
-            "flac": "audio/flac",
-            "m4a": "audio/mp4",
-            "mp4": "audio/mp4",
-            "wav": "audio/wav",
-            "ogg": "audio/ogg",
-            "opus": "audio/ogg",
-            "webm": "audio/webm",
-            "aac": "audio/aac",
-        }
-        ctype = ctype_map.get(real_ext, "audio/mpeg")
-        item = (raw, ctype, real_ext)
+    def _put_audio_cache(self, sid: int, item: tuple[bytes, str, str]):
         with self.lock:
             self.audio_cache[sid] = item
             self.audio_cache.move_to_end(sid)
-            while len(self.audio_cache) > 2:
+            max_bytes = 120 * 1024 * 1024
+            while len(self.audio_cache) > 4 or (len(self.audio_cache) > 1 and sum(len(v[0]) for v in self.audio_cache.values()) > max_bytes):
                 self.audio_cache.popitem(last=False)
-        return item
+
+    def _fetch_stream_url(self, cli: NeteaseEAPI, sid: int) -> dict:
+        d0 = {}
+        for lvl, enc in (("exhigh", "mp3"), ("standard", "mp3"), ("lossless", "flac")):
+            u = cli.eapi_request("/api/song/enhance/player/url/v1", {
+                "ids": json.dumps([sid]), "level": lvl, "encodeType": enc,
+            })
+            d0 = (u.get("data") or [{}])[0]
+            if d0.get("url"):
+                return d0
+        return d0
+
+    def get_playable_audio_stream(self, song_id: int, title_hint: str = "") -> tuple[bytes, str, str, int]:
+        """
+        Fetch & LRU-cache a browser-seekable audio stream for a NetEase cloud/catalog songId.
+        Deduplicates concurrent requests for the same songId, auto-heals stale replaced cloud IDs on 404,
+        and transcodes raw ADTS .aac / .wma / .ape streams to seekable MP3 via FFmpeg if available.
+        """
+        sid = self.resolve_latest_song_id(int(song_id))
+
+        # Per-song in-flight deduplication so <audio> probes + waveform fetch never download the same track twice
+        wait_ev = None
+        my_ev = None
+        while True:
+            sid = self.resolve_latest_song_id(sid)
+            with self.lock:
+                cached = self.audio_cache.get(sid)
+                if cached is not None:
+                    self.audio_cache.move_to_end(sid)
+                    return cached[0], cached[1], cached[2], sid
+                wait_ev = self._audio_inflight.get(sid)
+                if wait_ev is None:
+                    my_ev = threading.Event()
+                    self._audio_inflight[sid] = my_ev
+                    break
+            wait_ev.wait(timeout=125)
+            # Re-check cache after in-flight fetch finishes (if it failed, loop will retry once)
+            sid2 = self.resolve_latest_song_id(sid)
+            with self.lock:
+                cached2 = self.audio_cache.get(sid2)
+                if cached2 is not None:
+                    self.audio_cache.move_to_end(sid2)
+                    return cached2[0], cached2[1], cached2[2], sid2
+            # Previous in-flight attempt failed without caching; fall through to retry once or raise
+            with self.lock:
+                if self._audio_inflight.get(sid2) is None:
+                    my_ev = threading.Event()
+                    self._audio_inflight[sid2] = my_ev
+                    sid = sid2
+                    break
+
+        orig_inflight_sid = sid
+        try:
+            cli = self._new_client()
+            resolved_sid = sid
+            d0 = self._fetch_stream_url(cli, resolved_sid)
+            if not d0.get("url"):
+                # Auto-heal stale cached songId (e.g. track was replaced/re-uploaded on Cloud Drive)
+                live_sid = self._resolve_stale_cloud_id(cli, resolved_sid, title_hint=title_hint)
+                if live_sid and live_sid != resolved_sid:
+                    with self.lock:
+                        cached_live = self.audio_cache.get(live_sid)
+                        if cached_live is not None:
+                            self.audio_cache.move_to_end(live_sid)
+                            return cached_live[0], cached_live[1], cached_live[2], live_sid
+                    resolved_sid = live_sid
+                    d0 = self._fetch_stream_url(cli, resolved_sid)
+
+            if not d0.get("url"):
+                raise RuntimeError("无法获取该歌曲的网易云音频流（可能受版权限制或已被删除，建议刷新云盘体检或上传本地音频）")
+
+            ext = (d0.get("type") or "mp3").lower().lstrip(".")
+            dl_url = d0["url"].replace("http://", "https://")
+            rr = requests.get(
+                dl_url,
+                headers={"User-Agent": "NeteaseMusicDesktop/3.1.41.205564", "Referer": "https://music.163.com/"},
+                timeout=(15, 120),
+            )
+            rr.raise_for_status()
+            raw = rr.content
+            real_ext = detect_real_ext(raw, ext)
+
+            # Ensure browser <audio> can cleanly seek (raw ADTS .aac / .wma / .ape cannot seek reliably)
+            if real_ext not in ("mp3", "flac", "m4a", "mp4", "wav", "ogg", "opus", "webm") and find_ffmpeg():
+                raw = convert_audio_via_ffmpeg(raw, real_ext, "mp3")
+                real_ext = "mp3"
+
+            ctype_map = {
+                "mp3": "audio/mpeg",
+                "flac": "audio/flac",
+                "m4a": "audio/mp4",
+                "mp4": "audio/mp4",
+                "wav": "audio/wav",
+                "ogg": "audio/ogg",
+                "opus": "audio/ogg",
+                "webm": "audio/webm",
+                "aac": "audio/aac",
+            }
+            ctype = ctype_map.get(real_ext, "audio/mpeg")
+            item = (raw, ctype, real_ext)
+            self._put_audio_cache(resolved_sid, item)
+            return raw, ctype, real_ext, resolved_sid
+        finally:
+            with self.lock:
+                if self._audio_inflight.get(orig_inflight_sid) is my_ev:
+                    self._audio_inflight.pop(orig_inflight_sid, None)
+            if my_ev is not None:
+                my_ev.set()
 
     # --- Studio: Embed & Direct Upload (with optional cloud pull, playlist migration & old cleanup) ---
     def inspect_uploaded_audio(self, raw_bytes: bytes, filename: str):
@@ -865,6 +1008,9 @@ class LyricOSService:
                     with self.lock:
                         self.replaced_id_map[old_id] = final_sid
                         self.audio_cache.pop(old_id, None)
+                        self.lyric_cache.pop(old_id, None)
+                with self.lock:
+                    self.lyric_cache.pop(final_sid, None)
 
             if lyric_ok:
                 self._patch_scan_cache_after_embed(

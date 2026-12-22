@@ -66,9 +66,19 @@ class LyricOSHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_range_bytes(self, data: bytes, ctype: str):
+    def _write_stream_chunks(self, data: bytes):
+        mv = memoryview(data)
+        chunk_size = 65536
+        try:
+            for i in range(0, len(mv), chunk_size):
+                self.wfile.write(mv[i:i + chunk_size])
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            pass
+
+    def _send_range_bytes(self, data: bytes, ctype: str, extra_headers: dict = None):
         total = len(data)
         range_hdr = self.headers.get("Range")
+        parsed_range = None
         if range_hdr and range_hdr.startswith("bytes="):
             try:
                 spec = range_hdr[6:].split(",")[0].strip()
@@ -77,25 +87,36 @@ class LyricOSHandler(BaseHTTPRequestHandler):
                 end = int(end_s) if end_s else total - 1
                 start = max(0, min(start, total - 1))
                 end = max(start, min(end, total - 1))
-                chunk = data[start:end + 1]
-                self.send_response(206)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                self.send_header("Content-Length", str(len(chunk)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(chunk)
-                return
+                parsed_range = (start, end)
             except Exception:
-                pass
+                parsed_range = None
+
+        if parsed_range is not None:
+            start, end = parsed_range
+            chunk = data[start:end + 1]
+            self.send_response(206)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self._write_stream_chunks(chunk)
+            return
+
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(total))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        self._write_stream_chunks(data)
 
     def _decode_cover_meta(self, meta: dict):
         b64 = (meta.get("coverBase64") or "").strip()
@@ -148,16 +169,18 @@ class LyricOSHandler(BaseHTTPRequestHandler):
 
             if path == "/api/lyric/get":
                 sid = int((qs.get("id") or ["0"])[0])
-                return self._send_json(SERVICE.get_track_lyric(sid))
+                title_hint = (qs.get("title") or [""])[0]
+                return self._send_json(SERVICE.get_track_lyric(sid, title_hint=title_hint))
 
             if path == "/api/audio/stream":
                 sid = int((qs.get("id") or ["0"])[0])
+                title_hint = (qs.get("title") or [""])[0]
                 if not sid:
                     return self._send_json({"error": "缺少 songId"}, status=400)
                 if not SERVICE.get_session().get("logged_in"):
                     return self._send_json({"error": "请先扫码登录网易云音乐以调取云盘音频"}, status=401)
-                raw, ctype, _ = SERVICE.get_playable_audio_stream(sid)
-                return self._send_range_bytes(raw, ctype)
+                raw, ctype, _, resolved_sid = SERVICE.get_playable_audio_stream(sid, title_hint=title_hint)
+                return self._send_range_bytes(raw, ctype, extra_headers={"X-Resolved-Song-Id": str(resolved_sid)})
 
             if path == "/api/search":
                 q = (qs.get("q") or [""])[0]
@@ -199,7 +222,11 @@ class LyricOSHandler(BaseHTTPRequestHandler):
             elif fp.suffix == ".svg": ctype = "image/svg+xml"
             elif fp.suffix == ".ico": ctype = "image/x-icon"
             return self._send_bytes(fp.read_bytes(), ctype or "application/octet-stream")
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
         except Exception as e:
+            sys.stdout.write(f"[LyricOS] GET {path} ERROR: {e}\n")
+            sys.stdout.flush()
             return self._send_json({"error": str(e)}, status=500)
 
     def _drain_body(self):

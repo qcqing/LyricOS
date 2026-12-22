@@ -1644,6 +1644,9 @@ const timerState = {
   waveDragging: false,
   waveDecodeSeq: 0,
   waveDecodedForKey: "",
+  waveAbortCtrl: null,
+  lyricAbortCtrl: null,
+  loadSeq: 0,
 };
 
 function fmtLrcTime(sec) {
@@ -2138,11 +2141,15 @@ function applyWaveVisibility(visible, savePref = true) {
   }
   if (timerState.waveVisible) {
     const key = getTimerWaveSourceKey();
-    if (key && timerState.waveDecodedForKey !== key) {
+    const audio = $("tmAudio");
+    if (key && timerState.waveDecodedForKey !== key && audio && audio.readyState >= 1) {
       decodeTimerWaveform();
     } else {
       requestAnimationFrame(() => drawTimerWaveform());
     }
+  } else if (timerState.waveAbortCtrl) {
+    try { timerState.waveAbortCtrl.abort(); } catch (_) {}
+    timerState.waveAbortCtrl = null;
   }
 }
 
@@ -2150,7 +2157,14 @@ async function decodeTimerWaveform() {
   const key = getTimerWaveSourceKey();
   if (!key || !timerState.waveVisible) return;
 
+  if (timerState.waveAbortCtrl) {
+    try { timerState.waveAbortCtrl.abort(); } catch (_) {}
+    timerState.waveAbortCtrl = null;
+  }
+
   const seq = ++timerState.waveDecodeSeq;
+  const ctrl = new AbortController();
+  timerState.waveAbortCtrl = ctrl;
   timerState.wavePeaks = null;
   timerState.waveDuration = 0;
   if ($("tmWaveStatus")) $("tmWaveStatus").textContent = "正在解析音频波形峰谷...";
@@ -2161,8 +2175,14 @@ async function decodeTimerWaveform() {
     if (timerState.sourceType === "local" && timerState.localFile) {
       arrBuf = await timerState.localFile.arrayBuffer();
     } else if (timerState.sourceType === "cloud" && timerState.cloudSong) {
-      const resp = await fetch(`/api/audio/stream?id=${encodeURIComponent(timerState.cloudSong.songId)}`);
+      const qs = `id=${encodeURIComponent(timerState.cloudSong.songId)}&title=${encodeURIComponent(timerState.cloudSong.songName || "")}`;
+      const resp = await fetch(`/api/audio/stream?${qs}`, { signal: ctrl.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const resolvedId = parseInt(resp.headers.get("X-Resolved-Song-Id") || "0", 10);
+      if (resolvedId && timerState.cloudSong && Number(timerState.cloudSong.songId) !== resolvedId) {
+        timerState.cloudSong.songId = resolvedId;
+        loadCachedScan();
+      }
       arrBuf = await resp.arrayBuffer();
     }
     if (!arrBuf || seq !== timerState.waveDecodeSeq) return;
@@ -2219,9 +2239,11 @@ async function decodeTimerWaveform() {
     }
     drawTimerWaveform();
   } catch (e) {
-    if (seq !== timerState.waveDecodeSeq) return;
+    if (seq !== timerState.waveDecodeSeq || (e && e.name === "AbortError")) return;
     if ($("tmWaveStatus")) $("tmWaveStatus").textContent = `当前音频暂无法解码波形（不影响正常播放与打轴）`;
     drawTimerWaveform();
+  } finally {
+    if (timerState.waveAbortCtrl === ctrl) timerState.waveAbortCtrl = null;
   }
 }
 
@@ -2342,12 +2364,44 @@ function startTimerClockLoop() {
   }
 }
 
+function resetTimerPlaybackUI() {
+  if (timerState.waveAbortCtrl) {
+    try { timerState.waveAbortCtrl.abort(); } catch (_) {}
+    timerState.waveAbortCtrl = null;
+  }
+  if (timerState.lyricAbortCtrl) {
+    try { timerState.lyricAbortCtrl.abort(); } catch (_) {}
+    timerState.lyricAbortCtrl = null;
+  }
+  timerState.waveDecodeSeq++;
+  timerState.waveDecodedForKey = "";
+  timerState.wavePeaks = null;
+  timerState.waveDuration = 0;
+  timerState.lastActivePreviewIdx = -1;
+  timerState.lastPlayingRowIdx = -1;
+  const audio = $("tmAudio");
+  if (audio) {
+    try { audio.pause(); } catch (_) {}
+  }
+  if ($("tmPlayBtn")) $("tmPlayBtn").textContent = "▶";
+  if ($("tmLiveClock")) $("tmLiveClock").textContent = "00:00.000";
+  if ($("tmCurTime")) $("tmCurTime").textContent = "00:00.0";
+  if ($("tmDurTime")) $("tmDurTime").textContent = "00:00.0";
+  if ($("tmSeekBar")) $("tmSeekBar").value = "0";
+  if ($("tmWaveStatus")) $("tmWaveStatus").textContent = "等待音频流就绪后自动生成波形...";
+  drawTimerWaveform();
+}
+
 async function loadTimerLocalFile(file) {
   const ext = file.name.split(".").pop().toLowerCase();
   if (!SUPPORTED_AUDIO_EXTS.includes(ext)) {
     toast(`不支持 .${ext} 格式`, true);
     return;
   }
+  const isSwitching = timerState.sourceType !== "none";
+  resetTimerPlaybackUI();
+  const seq = ++timerState.loadSeq;
+
   if (timerState.localObjUrl) {
     URL.revokeObjectURL(timerState.localObjUrl);
   }
@@ -2360,26 +2414,33 @@ async function loadTimerLocalFile(file) {
   timerState.album = "";
 
   const audio = $("tmAudio");
+  audio.dataset.loadSeq = String(seq);
   audio.src = timerState.localObjUrl;
   audio.playbackRate = parseFloat($("tmSpeedSel").value) || 1;
   audio.load();
   updateTimerSourceBadge("加载中...");
   renderTimerCloudList();
-  timerState.waveDecodedForKey = "";
-  if (timerState.waveVisible) decodeTimerWaveform();
 
   // Inspect existing embedded metadata/lyrics in background
   try {
     const buf = await file.arrayBuffer();
-    const resp = await fetch("/api/studio/inspect", { method: "POST", body: buildFramedBinary({ filename: file.name }, buf) });
+    if (seq !== timerState.loadSeq) return;
+    const resp = await fetch("/api/studio/inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: buildFramedBinary({ filename: file.name }, buf),
+    });
     const info = await resp.json();
+    if (seq !== timerState.loadSeq) return;
     if (!info.error) {
       if (info.title) timerState.title = info.title;
       if (info.artist) timerState.artist = info.artist;
       if (info.album) timerState.album = info.album;
-      if (info.lyrics && timerState.lines.length === 0) {
+      if (info.lyrics && (isSwitching || timerState.lines.length === 0)) {
         timerState.lines = parseTextToTimerLines(info.lyrics, true);
         timerState.cursor = 0;
+        timerState.undoStack = [];
+        setTimerMode("tap");
         renderTimerLines(false);
         toast(`已自动载入本地音频内置的 ${timerState.lines.length} 行歌词，可微调或点「清空重打」`);
       }
@@ -2393,44 +2454,74 @@ async function loadTimerCloudSong(songObj, autoFetchLyric = false) {
     toast("请先扫码登录网易云音乐以调取云盘音频");
     return;
   }
+  resetTimerPlaybackUI();
+  const seq = ++timerState.loadSeq;
+
   if (timerState.localObjUrl) {
     URL.revokeObjectURL(timerState.localObjUrl);
     timerState.localObjUrl = null;
   }
   timerState.sourceType = "cloud";
   timerState.localFile = null;
-  timerState.cloudSong = songObj;
+  timerState.cloudSong = { ...songObj };
   timerState.title = songObj.songName || "";
   timerState.artist = songObj.artist || "";
   timerState.album = songObj.album || "";
 
   const audio = $("tmAudio");
-  audio.pause();
-  audio.src = `/api/audio/stream?id=${encodeURIComponent(songObj.songId)}&_t=${Date.now()}`;
+  audio.dataset.loadSeq = String(seq);
+  const qs = `id=${encodeURIComponent(songObj.songId)}&title=${encodeURIComponent(songObj.songName || "")}&_t=${Date.now()}`;
+  audio.src = `/api/audio/stream?${qs}`;
   audio.playbackRate = parseFloat($("tmSpeedSel").value) || 1;
   audio.load();
   updateTimerSourceBadge("正在从网易云拉取音频流...");
   renderTimerCloudList();
-  timerState.waveDecodedForKey = "";
-  if (timerState.waveVisible) decodeTimerWaveform();
   toast(`正在调取网易云音频「${songObj.songName}」...`);
 
   if (autoFetchLyric) {
-    await fetchCurrentCloudSongLyrics();
+    // Immediately clear previous track's lyrics so rapid song switching can never mix tracks
+    timerState.lines = [];
+    timerState.cursor = 0;
+    timerState.undoStack = [];
+    updateTimerProgressHUD();
+    if ($("tmLinesList")) {
+      $("tmLinesList").innerHTML = `<div class="empty-hint">正在拉取「${escapeHtml(songObj.songName || "")}」的歌词...</div>`;
+    }
+    await fetchCurrentCloudSongLyrics(seq);
   }
 }
 
-async function fetchCurrentCloudSongLyrics() {
+async function fetchCurrentCloudSongLyrics(expectedSeq = null) {
   if (!timerState.cloudSong || !timerState.cloudSong.songId) {
     toast("请先在下方列表选择一首网易云盘歌曲", true);
     return;
   }
+  if (timerState.lyricAbortCtrl) {
+    try { timerState.lyricAbortCtrl.abort(); } catch (_) {}
+    timerState.lyricAbortCtrl = null;
+  }
+  const ctrl = new AbortController();
+  timerState.lyricAbortCtrl = ctrl;
+  const reqSeq = expectedSeq !== null ? expectedSeq : timerState.loadSeq;
+  const targetName = timerState.cloudSong.songName || "";
   try {
-    const res = await apiGet(`/api/lyric/get?id=${timerState.cloudSong.songId}`);
+    const qs = `id=${encodeURIComponent(timerState.cloudSong.songId)}&title=${encodeURIComponent(targetName)}`;
+    const r = await fetch(`/api/lyric/get?${qs}`, { signal: ctrl.signal });
+    const res = await r.json();
+    if (!r.ok || res.error) throw new Error(res.error || `HTTP ${r.status}`);
+    if (reqSeq !== timerState.loadSeq) return;
+    if (res.resolvedSongId && timerState.cloudSong && Number(timerState.cloudSong.songId) !== Number(res.resolvedSongId)) {
+      timerState.cloudSong.songId = Number(res.resolvedSongId);
+      loadCachedScan();
+    }
     const txt = (res.bilingualLyric || res.lyric || "").trim();
     if (!txt) {
+      timerState.lines = [];
+      timerState.cursor = 0;
+      timerState.undoStack = [];
+      renderTimerLines(false);
       setTimerMode("raw");
-      toast("该歌曲目前没有现成歌词，请在左侧粘贴歌词文本（一句一行）后点击应用，再开始手动打轴");
+      toast(`「${targetName || "该歌曲"}」目前没有现成歌词，请在左侧粘贴歌词文本（一句一行）后点击应用，再开始打轴`);
       return;
     }
     timerState.lines = parseTextToTimerLines(txt, true);
@@ -2438,9 +2529,12 @@ async function fetchCurrentCloudSongLyrics() {
     timerState.undoStack = [];
     setTimerMode("tap");
     renderTimerLines(true);
-    toast(`已拉取「${timerState.cloudSong.songName}」的 ${timerState.lines.length} 行歌词，可直接修改或点「清空重打」`);
+    toast(`已拉取「${targetName}」的 ${timerState.lines.length} 行歌词，可直接修改或点「清空重打」`);
   } catch (e) {
+    if (reqSeq !== timerState.loadSeq || (e && e.name === "AbortError")) return;
     toast("拉取歌词失败：" + e.message, true);
+  } finally {
+    if (timerState.lyricAbortCtrl === ctrl) timerState.lyricAbortCtrl = null;
   }
 }
 
@@ -2497,13 +2591,16 @@ function renderTimerCloudList() {
       <span class="tm-cloud-item-tag">${s.status === "missing" ? "缺词" : "云盘"}</span>
     `;
     btn.addEventListener("click", () => {
+      const prevSid = timerState.cloudSong ? Number(timerState.cloudSong.songId) : null;
+      const isSwitching = timerState.sourceType === "local" || (prevSid !== null && prevSid !== Number(s.songId));
+      const shouldFetch = isSwitching || timerState.lines.length === 0;
       loadTimerCloudSong({
         songId: s.songId,
         songName: s.songName,
         artist: s.artist === "未知歌手" ? "" : s.artist,
         album: s.album === "未知专辑" ? "" : s.album,
         fileName: s.fileName || `${s.songName}.mp3`,
-      }, timerState.lines.length === 0);
+      }, shouldFetch);
     });
     box.appendChild(btn);
   });
@@ -2558,8 +2655,16 @@ function downloadTextFile(content, filename, mime = "text/plain;charset=utf-8") 
   audio.volume = 0.85;
 
   audio.addEventListener("loadedmetadata", () => {
+    if (audio.dataset.loadSeq && audio.dataset.loadSeq !== String(timerState.loadSeq)) return;
     updateTimerClockUI();
     updateTimerSourceBadge(`${fmtShortTime(audio.duration)} · 就绪`);
+    // Decode waveform only after <audio> is ready so server audio_cache is already hot (0 duplicate downloads)
+    if (timerState.waveVisible) {
+      const key = getTimerWaveSourceKey();
+      if (key && timerState.waveDecodedForKey !== key) {
+        decodeTimerWaveform();
+      }
+    }
   });
   audio.addEventListener("play", () => {
     $("tmPlayBtn").textContent = "❚❚";
@@ -2574,9 +2679,11 @@ function downloadTextFile(content, filename, mime = "text/plain;charset=utf-8") 
     updateTimerClockUI();
   });
   audio.addEventListener("error", () => {
+    if (audio.dataset.loadSeq && audio.dataset.loadSeq !== String(timerState.loadSeq)) return;
+    if (audio.error && audio.error.code === 1) return; // Ignore MEDIA_ERR_ABORTED from rapid song switches
     if (audio.src) {
       updateTimerSourceBadge("音频加载失败");
-      toast("音频加载失败：若是版权受限曲目，请点击「上传本地音频」加载本地文件", true);
+      toast("音频加载失败：若是版权受限或刚替换的旧曲目，请刷新云盘体检或上传本地音频", true);
     }
   });
 
