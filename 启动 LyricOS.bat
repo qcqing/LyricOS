@@ -7,6 +7,12 @@ cd /d "%~dp0"
 set "PY_EXE="
 set "PY_ARGS="
 
+rem 0. Prefer bundled portable Python runtime (zero-install portable edition)
+if exist "%~dp0runtime\python.exe" (
+    set "PY_EXE=%~dp0runtime\python.exe"
+    goto :found_py
+)
+
 rem 1. Prefer Windows Python Launcher (py -3)
 where py >nul 2>&1
 if %errorlevel%==0 (

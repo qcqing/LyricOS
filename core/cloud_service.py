@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import unicodedata
@@ -115,6 +116,9 @@ class LyricOSService:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir = self.data_dir / "backups"
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.staging_dir = self.data_dir / "_staging"
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        self._cleanup_stale_staging()
         self.cookie_file = str(self.data_dir / "session.json")
         self.scan_cache_file = self.data_dir / "last_scan.json"
         self.lock = threading.Lock()
@@ -1246,6 +1250,374 @@ class LyricOSService:
             )
         except Exception as e:
             self._update_task(tid, status="error", message=f"批量任务异常: {e}", log=f"错误: {e}")
+
+    # --- Local Bulk Import: Auto Lyric Matching & 3-Worker Direct Cloud Upload ---
+    def _cleanup_stale_staging(self, max_age_sec: int = 86400):
+        now = time.time()
+        try:
+            for d in self.staging_dir.iterdir():
+                if d.is_dir() and (now - d.stat().st_mtime) > max_age_sec:
+                    shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+
+    def auto_match_lyric_for_track(
+        self,
+        title: str,
+        artist: str = "",
+        album: str = "",
+        filename: str = "",
+        prefer_bilingual: bool = True,
+        bilingual_mode: str = "inline",
+        force_artist_mode: bool = False,
+    ) -> dict:
+        t = (title or "").strip()
+        a = (artist or "").strip()
+        stem = Path(filename).stem if filename else ""
+        if not t and stem:
+            if " - " in stem:
+                p0, p1 = [x.strip() for x in stem.split(" - ", 1)]
+                t = p0
+                if not a:
+                    a = p1
+            else:
+                t = stem
+
+        norm_t = _norm(t)
+        norm_a = _norm(a)
+        wants_variant = bool(re.search(r"live|现场|演唱会|remix|dj|翻唱|伴奏|纯音乐", t, re.I))
+
+        def score_cand(c: dict) -> int:
+            if not c.get("hasLyrics"):
+                return -999
+            ct = _norm(c.get("name") or "")
+            ca = _norm(c.get("artist") or "")
+            sc = 0
+            if norm_t and ct == norm_t:
+                sc += 110
+            elif norm_t and (norm_t in ct or ct in norm_t):
+                sc += 55
+            if norm_a and ca:
+                if norm_a == ca or norm_a in ca or ca in norm_a:
+                    sc += 60
+                else:
+                    # Check any slash-separated artist token overlap
+                    a_toks = [x for x in re.split(r"[/,&、\s]+", a.lower()) if len(x) >= 2]
+                    if any(tok in (c.get("artist") or "").lower() for tok in a_toks):
+                        sc += 45
+            if not wants_variant and re.search(r"live|现场|演唱会|remix|dj|翻唱|伴奏|钢琴版|cover", c.get("name") or "", re.I):
+                sc -= 26
+            sc += min(12, int(c.get("lyricLines") or 0) // 8)
+            if c.get("hasTranslation"):
+                sc += 6
+            return sc
+
+        def pick_best(cands: list) -> tuple[dict | None, int]:
+            best, best_sc = None, -999
+            for c in cands:
+                s = score_cand(c)
+                if s > best_sc:
+                    best, best_sc = c, s
+            return best, best_sc
+
+        used_artist_mode = False
+        is_hidden_artist = bool(re.search(r"周杰伦|jay\s*chou", f"{a} {t} {filename}", re.I))
+        best_cand = None
+        best_score = -999
+
+        if force_artist_mode or is_hidden_artist:
+            used_artist_mode = True
+            q_ar = f"{a or '周杰伦'} {t}".strip()
+            best_cand, best_score = pick_best(self.search_catalog(q_ar, artist_mode=True, limit=8))
+
+        if best_cand is None or best_score < 50:
+            q_std = f"{t} {a}".strip() or stem
+            if q_std:
+                c1, s1 = pick_best(self.search_catalog(q_std, artist_mode=False, limit=8))
+                if c1 and s1 > best_score:
+                    best_cand, best_score = c1, s1
+                    used_artist_mode = False
+
+        # Fallback: try artist full-album mode if standard search missed a copyright-restricted artist
+        if (best_cand is None or best_score < 60) and a and not used_artist_mode:
+            q_ar = f"{a.split('/')[0].strip()} {t}".strip()
+            c2, s2 = pick_best(self.search_catalog(q_ar, artist_mode=True, limit=8))
+            if c2 and s2 > best_score:
+                best_cand, best_score = c2, s2
+                used_artist_mode = True
+
+        # Last fallback: title-only search (handles swapped "Artist - Title" tags)
+        if (best_cand is None or best_score < 40) and t and a:
+            c3, s3 = pick_best(self.search_catalog(t, artist_mode=False, limit=6))
+            if c3 and s3 > best_score:
+                best_cand, best_score = c3, s3
+                used_artist_mode = False
+
+        if not best_cand or not best_cand.get("hasLyrics"):
+            return {
+                "matched": False,
+                "source": "none",
+                "lyric": "",
+                "origLyric": "",
+                "tlyric": "",
+                "hasTranslation": False,
+                "lyricLines": 0,
+                "matchId": None,
+                "matchTitle": "",
+                "matchArtist": "",
+                "matchAlbum": "",
+                "usedArtistMode": used_artist_mode,
+            }
+
+        orig_lrc = best_cand.get("lyric") or ""
+        tlyric = best_cand.get("tlyric") or ""
+        has_tr = bool(best_cand.get("hasTranslation") and tlyric)
+        final_lrc = orig_lrc
+        source = "online"
+        if prefer_bilingual and has_tr:
+            try:
+                final_lrc = merge_bilingual_lrc(orig_lrc, tlyric, mode=bilingual_mode or "inline")
+                source = "online_bilingual"
+            except Exception:
+                final_lrc = orig_lrc
+
+        _, line_cnt, _ = has_real_lyrics(final_lrc)
+        return {
+            "matched": True,
+            "source": source,
+            "lyric": final_lrc,
+            "origLyric": orig_lrc,
+            "tlyric": tlyric,
+            "hasTranslation": has_tr,
+            "lyricLines": line_cnt or int(best_cand.get("lyricLines") or 0),
+            "matchId": best_cand.get("id"),
+            "matchTitle": best_cand.get("name") or "",
+            "matchArtist": best_cand.get("artist") or "",
+            "matchAlbum": best_cand.get("album") or "",
+            "usedArtistMode": used_artist_mode,
+        }
+
+    def create_local_batch(self) -> str:
+        self._cleanup_stale_staging()
+        bid = uuid.uuid4().hex[:12]
+        bdir = self.staging_dir / bid
+        bdir.mkdir(parents=True, exist_ok=True)
+        return bid
+
+    def cancel_local_batch(self, batch_id: str):
+        if not batch_id or not re.fullmatch(r"[0-9a-f]{8,24}", str(batch_id)):
+            return
+        bdir = self.staging_dir / str(batch_id)
+        if bdir.exists():
+            shutil.rmtree(bdir, ignore_errors=True)
+
+    def add_local_batch_item(self, batch_id: str, index: int, raw_bytes: bytes, meta: dict) -> dict:
+        if not batch_id or not re.fullmatch(r"[0-9a-f]{8,24}", str(batch_id)):
+            raise ValueError("无效的批次 ID")
+        bdir = self.staging_dir / str(batch_id)
+        if not bdir.is_dir():
+            raise ValueError("批量暂存目录不存在或已过期")
+        if not raw_bytes:
+            raise ValueError("音频文件内容为空")
+        idx = int(index)
+        bin_path = bdir / f"{idx:04d}.bin"
+        meta_path = bdir / f"{idx:04d}.json"
+        bin_path.write_bytes(raw_bytes)
+        clean_meta = {
+            "index": idx,
+            "filename": meta.get("filename") or f"track_{idx}.mp3",
+            "title": (meta.get("title") or "").strip(),
+            "artist": (meta.get("artist") or "").strip(),
+            "album": (meta.get("album") or "").strip(),
+            "lyrics": meta.get("lyrics") or "",
+        }
+        meta_path.write_text(json.dumps(clean_meta, ensure_ascii=False), encoding="utf-8")
+        return {"ok": True, "index": idx, "size": len(raw_bytes)}
+
+    def start_local_batch_upload(self, batch_id: str, skip_without_lyrics: bool = False) -> str:
+        if not self.get_session().get("logged_in"):
+            raise RuntimeError("请先扫码登录网易云音乐")
+        if not batch_id or not re.fullmatch(r"[0-9a-f]{8,24}", str(batch_id)):
+            raise ValueError("无效的批次 ID")
+        bdir = self.staging_dir / str(batch_id)
+        if not bdir.is_dir():
+            raise ValueError("批量暂存目录不存在或已过期")
+        meta_files = sorted(bdir.glob("*.json"))
+        if not meta_files:
+            shutil.rmtree(bdir, ignore_errors=True)
+            raise ValueError("批次中没有待上传的音频文件")
+        tid = self._create_task("local_batch_upload", f"本地批量内嵌直传 ({len(meta_files)} 首)", total=len(meta_files))
+        threading.Thread(
+            target=self._run_local_batch_upload,
+            args=(tid, bdir, meta_files, bool(skip_without_lyrics)),
+            daemon=True,
+        ).start()
+        return tid
+
+    def _run_local_batch_upload(self, tid: str, bdir: Path, meta_files: list[Path], skip_without_lyrics: bool):
+        try:
+            uid = self.user_info["uid"]
+            cli0 = self._new_client()
+            total_n = len(meta_files)
+            self._update_task(tid, message=f"准备并发处理 {total_n} 首本地新歌...", log=f"共接收 {total_n} 首本地音频，开始 3 路并发无损内嵌并直传")
+
+            uploaded = []
+            skipped = []
+            failures = []
+            up_lock = threading.Lock()
+            done_cnt = [0]
+
+            def work(mp: Path):
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                bp = mp.with_suffix(".bin")
+                fname = m.get("filename") or "audio.mp3"
+                title = m.get("title") or Path(fname).stem
+                artist = m.get("artist") or ""
+                album = m.get("album") or ""
+                lrc_clean = (m.get("lyrics") or "").strip()
+                if lrc_clean and not lrc_clean.endswith("\n"):
+                    lrc_clean += "\n"
+
+                try:
+                    raw_bytes = bp.read_bytes()
+                    try:
+                        bp.unlink()
+                    except Exception:
+                        pass
+
+                    if skip_without_lyrics and not lrc_clean:
+                        with up_lock:
+                            skipped.append(title)
+                            done_cnt[0] += 1
+                        self._update_task(tid, done=done_cnt[0], log=f"跳过 {title}（无歌词且已勾选跳过）")
+                        return
+
+                    ext = Path(fname).suffix.lower().lstrip(".")
+                    embedded, out_ext, converted = prepare_and_embed_audio(raw_bytes, ext, lrc_clean, title, artist, album)
+                    del raw_bytes
+                    if converted:
+                        self._update_task(tid, log=f"自动转码 {title}：.{ext} -> .{out_ext.upper()}")
+
+                    md5 = hashlib.md5(embedded).hexdigest()
+                    size = len(embedded)
+                    bitrate_chk = "999000" if out_ext == "flac" else "320000"
+                    bitrate_info = "999" if out_ext == "flac" else "320"
+                    ctype = "audio/flac" if out_ext == "flac" else "audio/mpeg"
+                    safe_stem = re.sub(r'[\\/:*?"<>|]', "_", f"{title} - {artist}" if artist else title).strip() or Path(fname).stem
+                    upload_fname = f"{safe_stem}.{out_ext}"
+
+                    wcli = self._new_client()
+                    chk = wcli.eapi_request("/api/cloud/upload/check", {
+                        "bitrate": bitrate_chk, "ext": "", "length": size, "md5": md5, "songId": "0", "version": 1,
+                    })
+                    if chk.get("code") != 200:
+                        raise RuntimeError(f"云盘校验失败: {chk}")
+                    tok = wcli.eapi_request("/api/nos/token/alloc", {
+                        "bucket": "jd-musicrep-privatecloud-audio-public", "ext": out_ext,
+                        "filename": safe_stem, "local": False, "nos_product": 3, "type": "audio", "md5": md5,
+                    })
+                    rt = tok["result"]
+                    if chk.get("needUpload"):
+                        nos_upload_chunked(embedded, rt["bucket"], rt["objectKey"].replace("/", "%2F"), rt["token"], ctype)
+                    del embedded
+
+                    wcli2 = self._new_client()
+                    info = wcli2.eapi_request("/api/upload/cloud/info/v2", {
+                        "md5": md5, "songid": str(chk["songId"]), "filename": upload_fname,
+                        "song": title, "album": album, "artist": artist,
+                        "bitrate": bitrate_info, "resourceId": str(rt["resourceId"]),
+                    }, timeout=60)
+                    new_sid = info.get("songId")
+                    if info.get("code") != 200 or not new_sid:
+                        raise RuntimeError(f"云盘注册失败: {info}")
+                    pub = wcli2.eapi_request("/api/cloud/pub/v2", {"songid": str(new_sid)}, timeout=60)
+                    if pub.get("code") != 200:
+                        raise RuntimeError(f"云盘发布失败: {pub}")
+                    final_sid = int((pub.get("privateCloud") or {}).get("songId") or new_sid)
+
+                    rec = {
+                        "new_sid": final_sid,
+                        "title": title,
+                        "artist": artist,
+                        "album": album,
+                        "filename": upload_fname,
+                        "has_lrc": bool(lrc_clean),
+                        "lyric_ok": not bool(lrc_clean),
+                        "lyric_lines": 0,
+                    }
+                    with up_lock:
+                        uploaded.append(rec)
+                        done_cnt[0] += 1
+                    self._update_task(
+                        tid,
+                        done=done_cnt[0],
+                        message=f"已上传 {done_cnt[0]}/{total_n}：{title}",
+                        log=f"上传成功 {title} (songId={final_sid}{', 已内嵌歌词' if lrc_clean else ', 无歌词直传'})",
+                    )
+                except Exception as e:
+                    with up_lock:
+                        failures.append(f"{title}: {e}")
+                        done_cnt[0] += 1
+                    self._update_task(tid, done=done_cnt[0], log=f"失败 {title}: {e}")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                list(ex.map(work, meta_files))
+
+            # Verify cloud rolling lyrics for uploaded tracks that included lyrics
+            need_verify = [r for r in uploaded if r["has_lrc"]]
+            if need_verify:
+                self._update_task(tid, message=f"等待 16 秒后核验 {len(need_verify)} 首云端滚动歌词...")
+                time.sleep(16)
+                for rnd in (1, 2):
+                    for rec in need_verify:
+                        if rec["lyric_ok"]:
+                            continue
+                        try:
+                            clr = cli0.eapi_request("/api/cloud/lyric/get", {"userId": uid, "songId": rec["new_sid"], "lv": 0, "kv": 0, "tv": 0})
+                            gl = clr.get("lrc")
+                            if isinstance(gl, dict):
+                                gl = gl.get("lyric") or ""
+                            ok, lcnt, _ = has_real_lyrics(gl or "")
+                            if ok:
+                                rec["lyric_ok"] = True
+                                rec["lyric_lines"] = lcnt
+                        except Exception:
+                            pass
+                    if all(r["lyric_ok"] for r in need_verify):
+                        break
+                    if rnd == 1:
+                        time.sleep(16)
+
+            for rec in uploaded:
+                self._patch_scan_cache_after_embed(
+                    None, rec["new_sid"], rec["title"], rec["artist"], rec["album"], rec["filename"], rec["lyric_lines"],
+                )
+
+            lrc_verified_n = sum(1 for r in need_verify if r["lyric_ok"])
+            ok_n = len(uploaded)
+            if ok_n == 0 and failures:
+                final_status = "error"
+                final_msg = f"批量上传失败：0/{total_n} 首成功（{failures[0]}）"
+            elif failures:
+                final_status = "partial"
+                final_msg = f"部分完成：成功上传 {ok_n}/{total_n} 首（云端实证滚动歌词 {lrc_verified_n}/{len(need_verify)} 首），失败 {len(failures)} 首"
+            else:
+                skip_note = f"，跳过无词 {len(skipped)} 首" if skipped else ""
+                lrc_note = f"（云端实证滚动歌词 {lrc_verified_n}/{len(need_verify)} 首）" if need_verify else ""
+                final_status = "done"
+                final_msg = f"批量上传完成：成功 {ok_n}/{total_n} 首{lrc_note}{skip_note}"
+
+            self._update_task(
+                tid,
+                status=final_status,
+                done=total_n,
+                message=final_msg,
+                result={"uploaded": ok_n, "total": total_n, "lyricVerified": lrc_verified_n, "failed": len(failures), "skipped": len(skipped)},
+            )
+        except Exception as e:
+            self._update_task(tid, status="error", message=f"本地批量上传异常: {e}", log=f"错误: {e}")
+        finally:
+            shutil.rmtree(bdir, ignore_errors=True)
 
     def list_backups(self):
         out = []

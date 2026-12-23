@@ -1,6 +1,9 @@
-# Runtime user data, cookies, backups & local release zips (NEVER commit)
+# Runtime user data, cookies, backups, portable bundles & local release zips (NEVER commit)
 data/
 releases/
+runtime/
+bin/
+build_cache/
 *.cookie
 session.json
 

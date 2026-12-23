@@ -26,16 +26,16 @@ def find_ffmpeg() -> str | None:
     if env_ff:
         candidates.append(env_ff)
 
-    which_ff = shutil.which("ffmpeg")
-    if which_ff:
-        candidates.append(which_ff)
-
-    # Project-local portable ffmpeg
+    # Project-local portable ffmpeg (highest priority for zero-install portable builds)
     proj_root = Path(__file__).resolve().parent.parent
     candidates.extend([
         str(proj_root / "bin" / "ffmpeg.exe"),
         str(proj_root / "bin" / "ffmpeg"),
     ])
+
+    which_ff = shutil.which("ffmpeg")
+    if which_ff:
+        candidates.append(which_ff)
 
     # Common Windows / macOS / Linux installation locations (including creative suites)
     if os.name == "nt":

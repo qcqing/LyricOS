@@ -194,8 +194,8 @@
           <div class="mini-dropzone" id="dashDropzone">
             <div class="drop-icon">♫</div>
             <div class="drop-title">拖拽音频文件到这里</div>
-            <div class="drop-sub">MP3/FLAC 无损直嵌 · AAC/M4A/WAV 自动转码内嵌，不改原文件</div>
-            <input type="file" id="dashFileInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff" class="hidden" />
+            <div class="drop-sub">单曲精修 · 拖入多首歌自动进入批量自动配词直传，不改原文件</div>
+            <input type="file" id="dashFileInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff" multiple class="hidden" />
           </div>
 
           <div class="task-mini-box" id="dashTaskBox">
@@ -258,7 +258,15 @@
 
     <!-- ==================== TAB 3: LYRICS STUDIO ==================== -->
     <section class="view" id="view-studio">
-      <div class="studio-grid">
+      <div class="studio-mode-bar">
+        <div class="filter-pills" id="studioModeTabs">
+          <button class="filter-pill active" data-smode="single" type="button">单曲精修</button>
+          <button class="filter-pill" data-smode="batch" type="button">批量导入上传 <span id="stBatchCountChip">0</span></button>
+        </div>
+        <span class="muted studio-mode-hint">支持一次拖入多首本地新歌或整个文件夹 · 自动读标签与配词（含周杰伦全专辑模式）· 3 并发无损直传</span>
+      </div>
+
+      <div class="studio-grid" id="studioSinglePanel">
         <!-- Column 1: Audio Drop & Metadata -->
         <div class="bento-card matte-card studio-col">
           <div class="bento-head">
@@ -273,7 +281,7 @@
             <div class="drop-icon lg" id="studioDropIcon">♪</div>
             <div class="drop-title" id="studioFileLabel">拖拽 MP3 / FLAC / AAC / M4A 到此处</div>
             <div class="drop-sub" id="studioFileMeta">MP3/FLAC 无损直嵌 · AAC/M4A/WAV 自动转码 · 零改动原文件</div>
-            <input type="file" id="studioFileInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff" class="hidden" />
+            <input type="file" id="studioFileInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff" multiple class="hidden" />
           </div>
 
           <div class="form-stack">
@@ -398,6 +406,61 @@
             <button class="btn-glass-white full" id="stUploadCloudBtn">无损内嵌并直传网易云盘</button>
             <button class="btn-glass-dark full" id="stExportLocalBtn">仅导出带内嵌歌词的音频文件</button>
           </div>
+        </div>
+      </div>
+
+      <!-- Studio Sub-Panel B: Local Bulk Auto-Match & Direct Upload -->
+      <div class="studio-batch-panel hidden" id="studioBatchPanel">
+        <div class="bento-card matte-card batch-drop-card">
+          <div class="batch-dropzone" id="batchLocalDropzone">
+            <div class="batch-drop-left">
+              <div class="drop-icon">♫</div>
+              <div>
+                <div class="drop-title">拖拽多首本地音频或整个文件夹到这里（支持同目录 .lrc 自动配对）</div>
+                <div class="drop-sub">自动读取歌名/歌手标签、在线自动匹配滚动歌词（遇版权隐藏歌手自动启用全专辑搜词），零改动本地原文件</div>
+              </div>
+            </div>
+            <div class="batch-drop-btns">
+              <button class="action-pill emerald" id="batchPickFilesBtn" type="button">选择多首音频</button>
+              <button class="action-pill dark" id="batchPickFolderBtn" type="button">选择整个文件夹</button>
+              <input type="file" id="batchFilesInput" accept=".mp3,.flac,.aac,.m4a,.wav,.ogg,.opus,.wma,.aiff,.lrc" multiple class="hidden" />
+              <input type="file" id="batchFolderInput" webkitdirectory directory multiple class="hidden" />
+            </div>
+          </div>
+
+          <div class="batch-toolbar">
+            <div class="batch-summary" id="batchSummaryText">尚未导入本地音频 · 选择文件或拖入文件夹后会自动识别标签并匹配滚动歌词</div>
+            <div class="batch-toolbar-right">
+              <label class="toggle-label" title="命中含官方中文译文的歌曲时自动合并单行同亮双语">
+                <input type="checkbox" id="batchPreferBilingual" checked />
+                <span>自动合并双语</span>
+              </label>
+              <label class="toggle-label" title="勾选后仅上传已匹配到滚动歌词的歌曲">
+                <input type="checkbox" id="batchSkipNoLyric" />
+                <span>跳过无词曲目</span>
+              </label>
+              <button class="shift-btn emerald-btn" id="batchAutoMatchAllBtn" type="button">重配未匹配项</button>
+              <button class="shift-btn" id="batchClearAllBtn" type="button">清空列表</button>
+              <button class="btn-glass-white batch-upload-btn" id="batchStartUploadBtn" type="button">开始批量内嵌并直传网易云盘</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-card matte-card batch-table-card">
+          <table class="song-table">
+            <thead>
+              <tr>
+                <th style="width:38px;"><input type="checkbox" id="batchSelectAllChk" checked aria-label="全选" /></th>
+                <th style="width:30%;">歌曲标题 / 原文件</th>
+                <th style="width:24%;">歌手 / 专辑</th>
+                <th style="width:23%;">滚动歌词匹配状态</th>
+                <th style="width:210px; text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="batchLocalTbody">
+              <tr><td colspan="5" class="empty-cell">拖入多首本地歌曲或点击上方「选择整个文件夹」即可开始批量自动配词与上传</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -650,6 +713,46 @@
         <button class="close-btn" id="closeLyricModal">✕</button>
       </div>
       <pre class="lyric-preview-box" id="lyricPreviewBox"></pre>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: BATCH ITEM LYRIC EDITOR / SEARCH ==================== -->
+  <div class="modal-backdrop hidden" id="batchLyricModal">
+    <div class="modal-card glass-modal wide emerald-border">
+      <div class="modal-head">
+        <div>
+          <h3 id="blmTitle">查看 / 调整歌词</h3>
+          <p class="bento-sub" id="blmMeta">可手动重搜网易云曲库、导入本地 .lrc 或直接修改滚动歌词</p>
+        </div>
+        <button class="close-btn" id="closeBatchLyricModal" type="button">✕</button>
+      </div>
+
+      <div class="search-row" style="margin-bottom:8px;">
+        <input type="text" id="blmSearchInput" class="glass-input" placeholder="输入歌名 歌手 或 网易云 songId 重搜..." />
+        <button class="action-pill emerald" id="blmSearchBtn" type="button">搜歌词</button>
+      </div>
+      <div class="blm-tools-row">
+        <label class="toggle-label">
+          <input type="checkbox" id="blmArtistMode" />
+          <span>歌手全专辑模式（周杰伦等版权隐藏歌手）</span>
+        </label>
+        <label class="shift-btn cursor-pointer">
+          导入本地 .lrc
+          <input type="file" id="blmLrcFileInput" accept=".lrc,.txt" class="hidden" />
+        </label>
+      </div>
+
+      <div class="blm-grid">
+        <div class="search-results blm-results" id="blmSearchResults">
+          <div class="empty-hint sm">点击上方「搜歌词」可手动挑选任意版本（如原版 / Live / 含中译）</div>
+        </div>
+        <textarea id="blmEditor" class="lrc-editor blm-editor" placeholder="在这里粘贴或修改带时间轴的 LRC 歌词..."></textarea>
+      </div>
+
+      <div class="crop-actions" style="margin-top:14px;">
+        <button class="btn-glass-dark" id="blmCancelBtn" type="button">取消</button>
+        <button class="btn-glass-white" id="blmSaveBtn" type="button">保存此曲歌词</button>
+      </div>
     </div>
   </div>
 

@@ -995,6 +995,7 @@ function renderLibrary() {
       $("stSearchInput").value = `${song.songName} ${song.artist === "未知歌手" ? "" : song.artist}`.trim();
       if (song.artist && song.artist.includes("周杰伦")) $("stArtistMode").checked = true;
       renderStudioSourceUI();
+      setStudioMode("single");
       switchTab("studio");
       toast(`已绑定云盘原音源「${song.songName}」— 无需拖本地文件，选好歌词即可一键自动拉取并替换`);
       runStudioSearch();
@@ -1175,10 +1176,12 @@ async function openLyricModal(songId, name, artist) {
 $("closeLyricModal").addEventListener("click", () => $("lyricModal").classList.add("hidden"));
 
 // ==================== Studio: Drag, Inspect, Search LRC, Shift, Upload / Export ====================
-function bindDropzone(zoneEl, inputEl, onFile) {
+function bindDropzone(zoneEl, inputEl, onFile, onMultiFiles = null) {
   zoneEl.addEventListener("click", () => inputEl.click());
   inputEl.addEventListener("change", () => {
-    if (inputEl.files && inputEl.files[0]) onFile(inputEl.files[0]);
+    const files = inputEl.files ? Array.from(inputEl.files) : [];
+    if (files.length > 1 && onMultiFiles) onMultiFiles(files);
+    else if (files.length === 1) onFile(files[0]);
     inputEl.value = "";
   });
   ["dragenter", "dragover"].forEach((ev) => {
@@ -1187,10 +1190,57 @@ function bindDropzone(zoneEl, inputEl, onFile) {
   ["dragleave", "drop"].forEach((ev) => {
     zoneEl.addEventListener(ev, (e) => { e.preventDefault(); zoneEl.classList.remove("drag-over"); });
   });
-  zoneEl.addEventListener("drop", (e) => {
-    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f) onFile(f);
+  zoneEl.addEventListener("drop", async (e) => {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    if (onMultiFiles) {
+      const files = await extractDroppedFiles(dt);
+      if (files.length > 1 || (files.length === 1 && files[0]._fromDir)) {
+        onMultiFiles(files);
+        return;
+      }
+      if (files.length === 1) onFile(files[0]);
+    } else {
+      const f = dt.files && dt.files[0];
+      if (f) onFile(f);
+    }
   });
+}
+
+async function extractDroppedFiles(dataTransfer) {
+  const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  const entries = items
+    .map((it) => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
+    .filter(Boolean);
+  if (entries.length === 0) {
+    return dataTransfer.files ? Array.from(dataTransfer.files) : [];
+  }
+  const out = [];
+  async function walk(entry, fromDir = false) {
+    if (entry.isFile) {
+      await new Promise((resolve) => {
+        entry.file((f) => {
+          if (fromDir) f._fromDir = true;
+          out.push(f);
+          resolve();
+        }, () => resolve());
+      });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      await new Promise((resolve) => {
+        const readBatch = () => {
+          reader.readEntries(async (batch) => {
+            if (!batch || batch.length === 0) { resolve(); return; }
+            for (const child of batch) await walk(child, true);
+            readBatch();
+          }, () => resolve());
+        };
+        readBatch();
+      });
+    }
+  }
+  for (const en of entries) await walk(en, en.isDirectory);
+  return out;
 }
 
 const SUPPORTED_AUDIO_EXTS = ["mp3", "flac", "aac", "m4a", "mp4", "wav", "ogg", "oga", "opus", "wma", "aiff", "aif", "ape"];
@@ -1278,8 +1328,575 @@ async function handleAudioFileSelected(file) {
   }
 }
 
-bindDropzone($("dashDropzone"), $("dashFileInput"), handleAudioFileSelected);
-bindDropzone($("studioDropzone"), $("studioFileInput"), handleAudioFileSelected);
+bindDropzone($("dashDropzone"), $("dashFileInput"), handleAudioFileSelected, (files) => {
+  switchTab("studio");
+  setStudioMode("batch");
+  enqueueLocalBatchFiles(files);
+});
+bindDropzone($("studioDropzone"), $("studioFileInput"), handleAudioFileSelected, (files) => {
+  setStudioMode("batch");
+  enqueueLocalBatchFiles(files);
+});
+
+// ==================== Studio Local Bulk Auto-Match & Direct Upload ====================
+const batchLocalState = {
+  mode: "single", // "single" | "batch"
+  items: [],      // [{ uid, file, filename, ext, sizeMb, title, artist, album, hasCover, lyrics, lyricSource, lyricLines, matchInfo, status, checked }]
+  nextId: 1,
+  editingUid: null,
+  uploading: false,
+};
+
+function setStudioMode(mode) {
+  batchLocalState.mode = mode === "batch" ? "batch" : "single";
+  document.querySelectorAll("#studioModeTabs .filter-pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.smode === batchLocalState.mode);
+  });
+  if ($("studioSinglePanel")) $("studioSinglePanel").classList.toggle("hidden", batchLocalState.mode !== "single");
+  if ($("studioBatchPanel")) $("studioBatchPanel").classList.toggle("hidden", batchLocalState.mode !== "batch");
+}
+
+document.querySelectorAll("#studioModeTabs .filter-pill").forEach((btn) => {
+  btn.addEventListener("click", () => setStudioMode(btn.dataset.smode));
+});
+
+function normStemKey(name) {
+  return String(name || "")
+    .replace(/\.[^.]+$/, "")
+    .toLowerCase()
+    .replace(/[\s\-_.,()（）\[\]【】'"`]+/g, "");
+}
+
+function countLrcLines(lrcText) {
+  return (String(lrcText || "").match(/\[\d{1,2}:\d{2}/g) || []).length;
+}
+
+async function readTextFileSmart(file) {
+  const buf = await file.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch (_) {
+    try {
+      return new TextDecoder("gbk").decode(buf);
+    } catch (__) {
+      return new TextDecoder("utf-8").decode(buf);
+    }
+  }
+}
+
+function updateBatchLocalSummary() {
+  const items = batchLocalState.items;
+  if ($("stBatchCountChip")) $("stBatchCountChip").textContent = String(items.length);
+  const selAll = $("batchSelectAllChk");
+  if (selAll) {
+    selAll.checked = items.length > 0 && items.every((x) => x.checked);
+    selAll.indeterminate = items.some((x) => x.checked) && !items.every((x) => x.checked);
+  }
+  const summaryEl = $("batchSummaryText");
+  const upBtn = $("batchStartUploadBtn");
+  if (!summaryEl || !upBtn) return;
+
+  if (items.length === 0) {
+    summaryEl.textContent = "尚未导入本地音频 · 选择文件或拖入文件夹后会自动识别标签并匹配滚动歌词";
+    upBtn.disabled = true;
+    upBtn.textContent = "开始批量内嵌并直传网易云盘";
+    return;
+  }
+  const checked = items.filter((x) => x.checked);
+  const withLrc = checked.filter((x) => x.lyrics && x.lyrics.trim().length >= 15);
+  const busy = items.filter((x) => x.status === "inspecting" || x.status === "matching").length;
+  const skipNoLrc = $("batchSkipNoLyric") && $("batchSkipNoLyric").checked;
+  const effectiveN = skipNoLrc ? withLrc.length : checked.length;
+
+  summaryEl.textContent = busy > 0
+    ? `共 ${items.length} 首（正在自动识别与配词中，剩余 ${busy} 首）· 已配到滚动歌词 ${withLrc.length} 首`
+    : `已勾选 ${checked.length} / ${items.length} 首 · 已配滚动歌词 ${withLrc.length} 首 · 无词 ${checked.length - withLrc.length} 首`;
+  if (!batchLocalState.uploading) {
+    upBtn.disabled = effectiveN === 0 || busy > 0;
+    upBtn.textContent = effectiveN > 0
+      ? `开始批量内嵌并直传（${effectiveN} 首）`
+      : "开始批量内嵌并直传网易云盘";
+  }
+}
+
+function renderBatchLocalTable() {
+  updateBatchLocalSummary();
+  const tbody = $("batchLocalTbody");
+  if (!tbody) return;
+  const items = batchLocalState.items;
+  if (items.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">拖入多首本地歌曲或点击上方「选择整个文件夹」即可开始批量自动配词与上传</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = "";
+  const frag = document.createDocumentFragment();
+  items.forEach((it) => {
+    const tr = document.createElement("tr");
+    const fmtTag = ["mp3", "flac"].includes(it.ext)
+      ? `${it.ext.toUpperCase()} 无损`
+      : (["wav", "aiff", "aif", "ape"].includes(it.ext) ? `${it.ext.toUpperCase()}→FLAC` : `${it.ext.toUpperCase()}→MP3`);
+    const covTag = it.hasCover ? " · 保留原封面" : "";
+
+    let badgeCls = "instrumental";
+    let badgeTxt = "等待中";
+    if (it.status === "inspecting") { badgeCls = "cloud_private"; badgeTxt = "读取标签中..."; }
+    else if (it.status === "matching") { badgeCls = "cloud_private"; badgeTxt = "自动搜词中..."; }
+    else if (it.status === "local_lrc") { badgeCls = "official"; badgeTxt = `本地 .lrc · ${it.lyricLines}行`; }
+    else if (it.status === "embedded_lrc") { badgeCls = "official"; badgeTxt = `原文件内置 · ${it.lyricLines}行`; }
+    else if (it.status === "matched") {
+      badgeCls = "official";
+      badgeTxt = `${it.lyricSource === "online_bilingual" ? "双语匹配" : "自动匹配"} · ${it.lyricLines}行`;
+    } else if (it.status === "manual") {
+      badgeCls = "official";
+      badgeTxt = `手动编辑 · ${it.lyricLines}行`;
+    } else if (it.status === "unmatched") {
+      badgeCls = "partial";
+      badgeTxt = "未找到歌词";
+    } else if (it.status === "error") {
+      badgeCls = "missing";
+      badgeTxt = "解析失败";
+    }
+
+    tr.innerHTML = `
+      <td><input type="checkbox" class="bl-chk" ${it.checked ? "checked" : ""} /></td>
+      <td>
+        <input type="text" class="batch-inline-input bl-title" value="${escapeHtml(it.title)}" placeholder="歌曲标题" />
+        <div class="file-sub">${escapeHtml(it.filename)} · ${it.sizeMb} MB · ${fmtTag}${covTag}</div>
+      </td>
+      <td>
+        <input type="text" class="batch-inline-input sm bl-artist" value="${escapeHtml(it.artist)}" placeholder="歌手 (Artist)" />
+        <div class="file-sub">${escapeHtml(it.album || "自动继承/留空")}</div>
+      </td>
+      <td>
+        <span class="badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
+        <div class="batch-match-sub" title="${escapeHtml(it.matchInfo || "")}">${escapeHtml(it.matchInfo || "")}</div>
+      </td>
+      <td>
+        <div class="row-actions">
+          <button class="tbl-btn" data-ba="edit" type="button">看/改词</button>
+          <button class="tbl-btn emerald" data-ba="rematch" type="button" ${it.status === "matching" || it.status === "inspecting" ? "disabled" : ""}>重搜</button>
+          <button class="tbl-btn" data-ba="single" type="button" title="带入单曲精修（可裁封面或手动打轴）">精修</button>
+          <button class="tbl-btn" data-ba="del" type="button" title="移除">×</button>
+        </div>
+      </td>
+    `;
+
+    tr.querySelector(".bl-chk").addEventListener("change", (e) => {
+      it.checked = e.target.checked;
+      updateBatchLocalSummary();
+    });
+    tr.querySelector(".bl-title").addEventListener("input", (e) => { it.title = e.target.value; });
+    tr.querySelector(".bl-artist").addEventListener("input", (e) => { it.artist = e.target.value; });
+    tr.querySelector('[data-ba="edit"]').addEventListener("click", () => openBatchLyricModal(it.uid));
+    tr.querySelector('[data-ba="rematch"]').addEventListener("click", () => autoMatchSingleBatchItem(it, false));
+    tr.querySelector('[data-ba="single"]').addEventListener("click", () => {
+      setStudioMode("single");
+      handleAudioFileSelected(it.file).then(() => {
+        if (it.title) $("stTitle").value = it.title;
+        if (it.artist) $("stArtist").value = it.artist;
+        if (it.album) $("stAlbum").value = it.album;
+        if (it.lyrics) {
+          $("stLrcEditor").value = it.lyrics;
+          updateLrcStats();
+        }
+      });
+    });
+    tr.querySelector('[data-ba="del"]').addEventListener("click", () => {
+      batchLocalState.items = batchLocalState.items.filter((x) => x.uid !== it.uid);
+      renderBatchLocalTable();
+    });
+
+    frag.appendChild(tr);
+  });
+  tbody.appendChild(frag);
+}
+
+async function autoMatchSingleBatchItem(it, forceArtistMode = false) {
+  it.status = "matching";
+  it.matchInfo = "正在检索网易云滚动歌词...";
+  renderBatchLocalTable();
+  try {
+    const preferBi = $("batchPreferBilingual") ? $("batchPreferBilingual").checked : true;
+    const res = await apiPost("/api/batch/match_lyric", {
+      title: it.title,
+      artist: it.artist,
+      album: it.album,
+      filename: it.filename,
+      preferBilingual: preferBi,
+      bilingualMode: "inline",
+      forceArtistMode,
+    });
+    if (res.matched && res.lyric) {
+      it.lyrics = res.lyric;
+      it.lyricSource = res.source;
+      it.lyricLines = res.lyricLines || countLrcLines(res.lyric);
+      it.status = "matched";
+      if (!it.artist && res.matchArtist) it.artist = res.matchArtist;
+      if (!it.album && res.matchAlbum) it.album = res.matchAlbum;
+      const modeTag = res.usedArtistMode ? " · 全专辑模式" : "";
+      it.matchInfo = `${res.matchTitle} - ${res.matchArtist}${modeTag}`;
+    } else {
+      it.status = "unmatched";
+      it.matchInfo = "未命中滚动歌词，可改歌名点「重搜」或「看/改词」";
+    }
+  } catch (e) {
+    it.status = "unmatched";
+    it.matchInfo = "配词请求失败：" + e.message;
+  }
+  renderBatchLocalTable();
+}
+
+async function inspectAndMatchBatchItem(it, siblingLrcText) {
+  try {
+    const buf = await it.file.arrayBuffer();
+    const resp = await fetch("/api/studio/inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: buildFramedBinary({ filename: it.filename }, buf),
+    });
+    const info = await resp.json();
+    if (!resp.ok || info.error) throw new Error(info.error || `HTTP ${resp.status}`);
+    if (info.title) it.title = info.title;
+    if (info.artist) it.artist = info.artist;
+    if (info.album) it.album = info.album;
+    it.hasCover = Boolean(info.hasCover);
+
+    if (siblingLrcText && siblingLrcText.trim().length >= 15) {
+      it.lyrics = siblingLrcText.trim() + "\n";
+      it.lyricSource = "local_lrc";
+      it.lyricLines = countLrcLines(it.lyrics) || it.lyrics.split("\n").length;
+      it.status = "local_lrc";
+      it.matchInfo = "已自动配对同目录同名 .lrc 文件";
+      renderBatchLocalTable();
+      return;
+    }
+
+    if (info.lyrics && countLrcLines(info.lyrics) >= 3) {
+      it.lyrics = info.lyrics;
+      it.lyricSource = "embedded_lrc";
+      it.lyricLines = countLrcLines(info.lyrics);
+      it.status = "embedded_lrc";
+      it.matchInfo = "原音频文件已内置滚动歌词";
+      renderBatchLocalTable();
+      return;
+    }
+
+    await autoMatchSingleBatchItem(it, false);
+  } catch (e) {
+    it.status = "error";
+    it.matchInfo = "标签解析失败：" + e.message;
+    renderBatchLocalTable();
+  }
+}
+
+async function enqueueLocalBatchFiles(rawFiles) {
+  const all = Array.from(rawFiles || []);
+  const lrcFiles = [];
+  const audioFiles = [];
+  for (const f of all) {
+    const ext = (f.name.split(".").pop() || "").toLowerCase();
+    if (ext === "lrc") lrcFiles.push(f);
+    else if (SUPPORTED_AUDIO_EXTS.includes(ext)) audioFiles.push(f);
+  }
+  if (audioFiles.length === 0) {
+    toast("未在所选内容中找到支持的音频文件（MP3 / FLAC / AAC / M4A / WAV / OGG / OPUS / WMA）", true);
+    return;
+  }
+
+  // Pair sibling .lrc files by normalized filename stem
+  const lrcMap = new Map();
+  for (const lf of lrcFiles) {
+    try {
+      const txt = await readTextFileSmart(lf);
+      lrcMap.set(normStemKey(lf.name), txt);
+    } catch (_) {}
+  }
+
+  const newlyAdded = [];
+  const existingKeys = new Set(batchLocalState.items.map((x) => `${x.filename}:${x.file.size}`));
+  for (const f of audioFiles) {
+    const key = `${f.name}:${f.size}`;
+    if (existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    const ext = (f.name.split(".").pop() || "").toLowerCase();
+    const stem = f.name.replace(/\.[^.]+$/, "");
+    const item = {
+      uid: batchLocalState.nextId++,
+      file: f,
+      filename: f.name,
+      ext,
+      sizeMb: (f.size / 1024 / 1024).toFixed(1),
+      title: stem,
+      artist: "",
+      album: "",
+      hasCover: false,
+      lyrics: "",
+      lyricSource: "none",
+      lyricLines: 0,
+      matchInfo: "排队读取标签...",
+      status: "inspecting",
+      checked: true,
+    };
+    batchLocalState.items.push(item);
+    newlyAdded.push(item);
+  }
+
+  if (newlyAdded.length === 0) {
+    toast("所选音频已在批量列表中");
+    return;
+  }
+
+  renderBatchLocalTable();
+  toast(`已添加 ${newlyAdded.length} 首本地音频${lrcMap.size ? `（含 ${lrcMap.size} 份本地 .lrc）` : ""}，正在自动识别标签并匹配滚动歌词...`);
+
+  // Run 3-way concurrent inspect + auto-match pool
+  let cursor = 0;
+  async function worker() {
+    while (cursor < newlyAdded.length) {
+      const it = newlyAdded[cursor++];
+      const sibLrc = lrcMap.get(normStemKey(it.filename)) || "";
+      await inspectAndMatchBatchItem(it, sibLrc);
+    }
+  }
+  await Promise.all([worker(), worker(), worker()]);
+}
+
+// Bind Batch Dropzone & Toolbar
+if ($("batchLocalDropzone")) {
+  const bdz = $("batchLocalDropzone");
+  bdz.addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;
+    $("batchFilesInput").click();
+  });
+  ["dragenter", "dragover"].forEach((ev) => bdz.addEventListener(ev, (e) => { e.preventDefault(); bdz.classList.add("drag-over"); }));
+  ["dragleave", "drop"].forEach((ev) => bdz.addEventListener(ev, (e) => { e.preventDefault(); bdz.classList.remove("drag-over"); }));
+  bdz.addEventListener("drop", async (e) => {
+    const files = await extractDroppedFiles(e.dataTransfer);
+    if (files.length) enqueueLocalBatchFiles(files);
+  });
+}
+if ($("batchPickFilesBtn")) {
+  $("batchPickFilesBtn").addEventListener("click", (e) => { e.stopPropagation(); $("batchFilesInput").click(); });
+}
+if ($("batchPickFolderBtn")) {
+  $("batchPickFolderBtn").addEventListener("click", (e) => { e.stopPropagation(); $("batchFolderInput").click(); });
+}
+if ($("batchFilesInput")) {
+  $("batchFilesInput").addEventListener("change", (e) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length) enqueueLocalBatchFiles(files);
+    e.target.value = "";
+  });
+}
+if ($("batchFolderInput")) {
+  $("batchFolderInput").addEventListener("change", (e) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length) enqueueLocalBatchFiles(files);
+    e.target.value = "";
+  });
+}
+if ($("batchSelectAllChk")) {
+  $("batchSelectAllChk").addEventListener("change", (e) => {
+    const val = e.target.checked;
+    batchLocalState.items.forEach((x) => { x.checked = val; });
+    renderBatchLocalTable();
+  });
+}
+if ($("batchSkipNoLyric")) {
+  $("batchSkipNoLyric").addEventListener("change", () => updateBatchLocalSummary());
+}
+if ($("batchAutoMatchAllBtn")) {
+  $("batchAutoMatchAllBtn").addEventListener("click", async () => {
+    const targets = batchLocalState.items.filter((x) => x.status === "unmatched" || x.status === "error");
+    if (targets.length === 0) {
+      toast("全部曲目都已配好歌词啦！");
+      return;
+    }
+    toast(`正在重新自动匹配 ${targets.length} 首未配词曲目...`);
+    let idx = 0;
+    async function w() {
+      while (idx < targets.length) {
+        await autoMatchSingleBatchItem(targets[idx++], false);
+      }
+    }
+    await Promise.all([w(), w()]);
+  });
+}
+if ($("batchClearAllBtn")) {
+  $("batchClearAllBtn").addEventListener("click", () => {
+    if (batchLocalState.uploading) return;
+    batchLocalState.items = [];
+    renderBatchLocalTable();
+  });
+}
+
+// Batch Item Lyric Modal (Edit / Re-search / Import .lrc)
+function openBatchLyricModal(uid) {
+  const it = batchLocalState.items.find((x) => x.uid === uid);
+  if (!it) return;
+  batchLocalState.editingUid = uid;
+  $("blmTitle").textContent = `歌词校对：${it.title || it.filename}`;
+  $("blmMeta").textContent = `${it.filename} · ${it.artist || "未知歌手"} · 当前 ${countLrcLines(it.lyrics)} 行时间轴歌词`;
+  $("blmSearchInput").value = `${it.title || ""} ${it.artist || ""}`.trim();
+  $("blmArtistMode").checked = `${it.artist} ${it.filename}`.includes("周杰伦");
+  $("blmEditor").value = it.lyrics || "";
+  $("blmSearchResults").innerHTML = `<div class="empty-hint sm">点击上方「搜歌词」可手动挑选任意版本（支持原版 / Live / 官方中译）</div>`;
+  $("batchLyricModal").classList.remove("hidden");
+}
+function closeBatchLyricModal() {
+  if ($("batchLyricModal")) $("batchLyricModal").classList.add("hidden");
+  batchLocalState.editingUid = null;
+}
+async function runBatchModalSearch() {
+  const q = $("blmSearchInput").value.trim();
+  if (!q) return;
+  const artistMode = $("blmArtistMode").checked;
+  const box = $("blmSearchResults");
+  box.innerHTML = `<div class="empty-hint sm">正在检索网易云词库...</div>`;
+  try {
+    const res = await apiGet(`/api/search?q=${encodeURIComponent(q)}&artist_mode=${artistMode ? 1 : 0}&limit=8`);
+    const items = res.items || [];
+    if (items.length === 0) {
+      box.innerHTML = `<div class="empty-hint sm">未搜到结果，可尝试更换关键词或勾选「歌手全专辑模式」</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    items.forEach((cand) => {
+      const row = document.createElement("div");
+      row.className = "search-item";
+      const zhTag = cand.hasTranslation ? `<span class="mini-tag-zh">含中译</span>` : "";
+      row.innerHTML = `
+        <div class="mini-row-left">
+          <div class="mini-row-title">${escapeHtml(cand.name)} <span class="muted">· ${escapeHtml(cand.artist)}</span></div>
+          <div class="mini-row-sub">${zhTag}${escapeHtml(cand.album)} · ${cand.hasLyrics ? `${cand.lyricLines} 行` : "无词"}</div>
+        </div>
+        <button class="tbl-btn ${cand.hasLyrics ? "emerald" : ""}" type="button" ${cand.hasLyrics ? "" : "disabled"}>${cand.hasLyrics ? "采用" : "无词"}</button>
+      `;
+      if (cand.hasLyrics) {
+        row.querySelector("button").addEventListener("click", async () => {
+          let txt = cand.lyric || "";
+          const preferBi = $("batchPreferBilingual") ? $("batchPreferBilingual").checked : true;
+          if (preferBi && cand.hasTranslation && cand.tlyric) {
+            try {
+              const mr = await apiPost("/api/lrc/merge", { lyric: cand.lyric, tlyric: cand.tlyric, mode: "inline" });
+              txt = mr.lyric;
+            } catch (_) {}
+          }
+          $("blmEditor").value = txt;
+          toast(`已载入「${cand.name}」的滚动歌词，点击下方「保存此曲歌词」生效`);
+        });
+      }
+      box.appendChild(row);
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="empty-hint sm">搜索失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+if ($("closeBatchLyricModal")) $("closeBatchLyricModal").addEventListener("click", closeBatchLyricModal);
+if ($("blmCancelBtn")) $("blmCancelBtn").addEventListener("click", closeBatchLyricModal);
+if ($("blmSearchBtn")) $("blmSearchBtn").addEventListener("click", runBatchModalSearch);
+if ($("blmSearchInput")) $("blmSearchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runBatchModalSearch(); });
+if ($("blmLrcFileInput")) {
+  $("blmLrcFileInput").addEventListener("change", async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) {
+      $("blmEditor").value = await readTextFileSmart(f);
+      toast(`已导入歌词文件：${f.name}`);
+    }
+    e.target.value = "";
+  });
+}
+if ($("blmSaveBtn")) {
+  $("blmSaveBtn").addEventListener("click", () => {
+    const it = batchLocalState.items.find((x) => x.uid === batchLocalState.editingUid);
+    if (it) {
+      const txt = $("blmEditor").value.trim();
+      it.lyrics = txt ? txt + "\n" : "";
+      it.lyricLines = countLrcLines(it.lyrics) || (txt ? txt.split("\n").length : 0);
+      it.status = txt ? "manual" : "unmatched";
+      it.matchInfo = txt ? "已手动确认歌词" : "已清空歌词";
+      renderBatchLocalTable();
+    }
+    closeBatchLyricModal();
+    toast("已保存该曲目歌词");
+  });
+}
+
+// Start Bulk Staging & Background 3-Worker Upload
+if ($("batchStartUploadBtn")) {
+  $("batchStartUploadBtn").addEventListener("click", async () => {
+    if (batchLocalState.uploading) return;
+    if (!state.user.logged_in) {
+      openQrModal();
+      toast("请先扫码登录网易云音乐");
+      return;
+    }
+    const skipNoLrc = $("batchSkipNoLyric") && $("batchSkipNoLyric").checked;
+    const selected = batchLocalState.items.filter((x) => x.checked && (!skipNoLrc || (x.lyrics && x.lyrics.trim().length >= 15)));
+    if (selected.length === 0) {
+      toast("没有可上传的曲目（请勾选歌曲或取消「跳过无词曲目」）", true);
+      return;
+    }
+
+    const btn = $("batchStartUploadBtn");
+    batchLocalState.uploading = true;
+    btn.disabled = true;
+    let batchId = null;
+    try {
+      btn.textContent = "正在创建批量任务...";
+      const cr = await apiPost("/api/batch/local/create", {});
+      batchId = cr.batchId;
+
+      for (let i = 0; i < selected.length; i++) {
+        const it = selected[i];
+        btn.textContent = `正在传送音频 (${i + 1}/${selected.length})...`;
+        const buf = await it.file.arrayBuffer();
+        const meta = {
+          batchId,
+          index: i,
+          filename: it.filename,
+          title: it.title.trim() || it.filename.replace(/\.[^.]+$/, ""),
+          artist: it.artist.trim(),
+          album: it.album.trim(),
+          lyrics: it.lyrics || "",
+        };
+        const resp = await fetch("/api/batch/local/add_item", {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: buildFramedBinary(meta, buf),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.status === 401) {
+          loadSession();
+          openQrModal();
+          throw new Error(data.error || "登录状态已失效，请重新扫码登录");
+        }
+        if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+
+      btn.textContent = "正在启动后台 3 并发直传...";
+      await apiPost("/api/batch/local/start", { batchId, skipWithoutLyrics: skipNoLrc });
+      batchId = null; // Handed off to background task
+
+      // Remove submitted items from local queue
+      const sentUids = new Set(selected.map((x) => x.uid));
+      batchLocalState.items = batchLocalState.items.filter((x) => !sentUids.has(x.uid));
+      renderBatchLocalTable();
+      toast(`已启动 ${selected.length} 首本地新歌批量内嵌直传，请在任务面板查看实时进度！`);
+      switchTab("tasks");
+      pollTasksNow();
+    } catch (e) {
+      if (batchId) {
+        apiPost("/api/batch/local/cancel", { batchId }).catch(() => {});
+      }
+      toast("批量提交失败：" + e.message, true);
+    } finally {
+      batchLocalState.uploading = false;
+      updateBatchLocalSummary();
+    }
+  });
+}
 
 $("stLrcFileInput").addEventListener("change", async (e) => {
   const f = e.target.files && e.target.files[0];
@@ -2901,6 +3518,7 @@ function downloadTextFile(content, filename, mime = "text/plain;charset=utf-8") 
       renderStudioSourceUI();
     }
 
+    setStudioMode("single");
     switchTab("studio");
     const timed = timerState.lines.filter((x) => x.time !== null).length;
     toast(`已将 ${timed} 行打轴歌词与音源同步到「内嵌直传」，可核对标题/歌手/封面后嵌入上传！`);
@@ -3235,8 +3853,12 @@ function downloadTextFile(content, filename, mime = "text/plain;charset=utf-8") 
   if ($("confirmCropBtn")) $("confirmCropBtn").addEventListener("click", confirmCoverCrop);
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && $("coverCropModal") && !$("coverCropModal").classList.contains("hidden")) {
-      closeCoverCropModal();
+    if (e.key === "Escape") {
+      if ($("coverCropModal") && !$("coverCropModal").classList.contains("hidden")) {
+        closeCoverCropModal();
+      } else if ($("batchLyricModal") && !$("batchLyricModal").classList.contains("hidden")) {
+        closeBatchLyricModal();
+      }
     }
   });
 
@@ -3470,7 +4092,7 @@ function renderTasksUI() {
             }
           }
         }
-        if (["scan", "studio_upload", "batch_embed"].includes(fin.kind) && ["done", "partial"].includes(fin.status)) {
+        if (["scan", "studio_upload", "batch_embed", "local_batch_upload"].includes(fin.kind) && ["done", "partial"].includes(fin.status)) {
           loadCachedScan();
         }
         refreshBackups();

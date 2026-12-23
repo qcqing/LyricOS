@@ -355,6 +355,52 @@ class LyricOSHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json({"taskId": tid})
 
+            if path == "/api/batch/match_lyric":
+                body = self._read_json_body()
+                res = SERVICE.auto_match_lyric_for_track(
+                    title=body.get("title") or "",
+                    artist=body.get("artist") or "",
+                    album=body.get("album") or "",
+                    filename=body.get("filename") or "",
+                    prefer_bilingual=bool(body.get("preferBilingual", True)),
+                    bilingual_mode=body.get("bilingualMode") or "inline",
+                    force_artist_mode=bool(body.get("forceArtistMode", False)),
+                )
+                return self._send_json(res)
+
+            if path == "/api/batch/local/create":
+                self._drain_body()
+                if not SERVICE.get_session().get("logged_in"):
+                    return self._send_json({"error": "登录状态已失效，请重新扫码登录网易云音乐"}, status=401)
+                return self._send_json({"batchId": SERVICE.create_local_batch()})
+
+            if path == "/api/batch/local/add_item":
+                meta, raw = self._read_framed_binary()
+                if not SERVICE.get_session().get("logged_in"):
+                    return self._send_json({"error": "登录状态已失效，请重新扫码登录网易云音乐"}, status=401)
+                res = SERVICE.add_local_batch_item(
+                    batch_id=meta.get("batchId") or "",
+                    index=int(meta.get("index") or 0),
+                    raw_bytes=raw,
+                    meta=meta,
+                )
+                return self._send_json(res)
+
+            if path == "/api/batch/local/start":
+                body = self._read_json_body()
+                if not SERVICE.get_session().get("logged_in"):
+                    return self._send_json({"error": "登录状态已失效，请重新扫码登录网易云音乐"}, status=401)
+                tid = SERVICE.start_local_batch_upload(
+                    batch_id=body.get("batchId") or "",
+                    skip_without_lyrics=bool(body.get("skipWithoutLyrics", False)),
+                )
+                return self._send_json({"taskId": tid})
+
+            if path == "/api/batch/local/cancel":
+                body = self._read_json_body()
+                SERVICE.cancel_local_batch(body.get("batchId") or "")
+                return self._send_json({"ok": True})
+
             return self._send_json({"error": "Not found"}, status=404)
         except Exception as e:
             sys.stdout.write(f"[LyricOS] POST {path} ERROR: {e}\n")
